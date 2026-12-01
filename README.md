@@ -33,8 +33,10 @@ IPv4 and IPv6.
     network, so a site keeps one link) in the saturated direction's
     weights. Overflow clears only once aggregate demand across all active
     links drops below `overflow_at - 20` % (for 3 rounds and ≥ 60 s),
-    avoiding oscillation. Set `spill_idle 1` to always spread bulk
-    connections even when the primary is idle.
+    avoiding oscillation. Set `spill_idle 1` (recommended with unlimited
+    5G tethers + Steam/keep-alive downloaders that open all sockets at
+    `t=0s`) to spread `bulk_domain` and `> bulk_conns` immediately while
+    keeping normal `1–4`-connection traffic on the primary until busy.
 
   So while the WAN is unburdened, extra links stay untouched; once WAN
   download or upload saturates, bulk and new flows overflow cleanly onto
@@ -221,7 +223,9 @@ ACL group `linkpool` (`/usr/share/rpcd/acl.d/linkpool.json`): read =
 ## Limitations
 
 - One connection = one link. A single TCP download never exceeds one
-  link's speed; multi-connection downloads and many clients do.
+  link's speed; multi-connection downloads and many clients do. Traffic
+  inside a single VPN/WARP/WireGuard tunnel shares one socket and stays on
+  one link (split-tunnel bulk apps outside the VPN to aggregate).
 - A download or upload from one site over `bulk_conns` or fewer
   connections uses one link (the primary in `auto` mode). Use `conn` for
   maximum throughput at the cost of session stability.
