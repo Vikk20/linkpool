@@ -179,6 +179,30 @@ if (fo) {
 	set_lan4([]);
 }
 
-if (failures) { warn(`${failures} test(s) failed\n`); return failures; }
+// 12. quality: bufferbloat over the link's own idle baseline cuts its share
+set_state({ rtt_bad: 400, rtt_load: 80, loss_bad: 20 }, [], { '4': null, '6': null });
+ok(quality({ rtt: 60, base: 50, loss: 0 }) == 1, 'quality: near baseline = 1');
+ok(quality({ rtt: 500, base: 50, loss: 0 }) < 0.3, 'quality: 50 ms idle at 500 ms is heavily penalised');
+ok(quality({ rtt: 2000, base: 50, loss: 0 }) == 0.25, 'quality floor 0.25');
+ok(quality({ rtt: 300, base: 280, loss: 0 }) == 1, 'quality: high but steady latency (satellite-like) not penalised');
+ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
+
+// 13. a bloated link (rtt over base + rtt_load) is weighted at what it carries
+{
+	let h_ok = { avail: true, state: 'up', rtt: 21, base: 21, loss: 0, factor_s: 1.0 };
+	let h_bl = { avail: true, state: 'up', rtt: 400, base: 55, loss: 0, factor_s: 0.4 };
+	let w0 = { name: 'wan', main: true, index: 0, cap_dn: 100, cap_up: 100, rx_avg: 104, rx_mbps: 104, tx_avg: 2, tx_mbps: 2,
+		min_weight: 10, max_weight: 100, h4: h_ok, h6: { avail: false } };
+	let t1 = { name: 'tether', main: false, index: 1, cap_dn: 144, cap_up: 10, rx_avg: 23, rx_mbps: 23, tx_avg: 1, tx_mbps: 1,
+		min_weight: 0, max_weight: 90, h4: h_bl, h6: { avail: false } };
+	set_state({ weight_mode: 'auto', rtt_load: 80, loss_bad: 20, rtt_bad: 400 }, [ w0, t1 ], { '4': null, '6': null });
+	let wh = weights('4', [ 0, 1 ], false, true);
+	ok(wh[1] * 100 / BUCKETS <= 30, `bloated tether gets a small share while both are full (got ${wh[1] * 100 / BUCKETS}%)`);
+	h_bl.rtt = 60; h_bl.factor_s = 1.0;
+	let wh2 = weights('4', [ 0, 1 ], false, true);
+	ok(wh2[1] * 100 / BUCKETS >= 80, `healthy tether with headroom takes the overflow (got ${wh2[1] * 100 / BUCKETS}%)`);
+}
+
+if (failures) { warn(`${failures} test(s) failed\n`); die(`${failures} unit test(s) failed`); }
 print('ALL UNIT TESTS PASSED\n');
 return 0;

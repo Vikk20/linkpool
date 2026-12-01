@@ -155,7 +155,7 @@ function load_cfg() {
 			mtu_cfg: s.mtu ?? 'auto', mtu_default: num(s.mtu_default, 1400) });
 	});
 	const KEEP = [ 'dev', 'dev6', 'up4', 'up6', 'gw4', 'gw6', 'addr4', 'addr6', 'h4', 'h6', 'rx', 'tx', 'rx_bps', 'tx_bps',
-		'rx_mbps', 'tx_mbps', 'rx_avg', 'tx_avg', 'cap_dn', 'cap_up', 'loaded_n', 'mtu4', 'mtu6', 'mtu_key', 'wd4', 'wd6', 'wu4', 'wu6', 'flows', 'since' ];
+		'rx_mbps', 'tx_mbps', 'rx_avg', 'tx_avg', 'cap_dn', 'cap_up', 'loaded_n', 'mtu4', 'mtu6', 'mtu_key', 'wd4', 'wd6', 'wu4', 'wu6', 'qa4', 'qa6', 'flows', 'since' ];
 	for (let l in out) {
 		let o = old[l.name];
 		l.mark = l.index << 24;
@@ -757,7 +757,7 @@ function quantize(pcts) {
 	// largest remainder: percentages -> BUCKETS buckets
 	let psum = 0;
 	for (let p in pcts) psum += p;
-	if (psum > 0 && psum < 99.99) pcts = map(pcts, (p) => 100 * p / psum);
+	if (psum > 0 && psum < 99.99) pcts = map(pcts, (p) => 100.0 * p / psum);
 	let n = length(pcts), out = [], rem = [], used = 0;
 	for (let i = 0; i < n; i++) {
 		let x = pcts[i] * BUCKETS / 100;
@@ -788,8 +788,11 @@ function link_weight_base(l, fam, up, by_headroom) {
 	if (G.weight_mode == 'fixed') return max(0, l.weight);
 	let cap = up ? l.cap_up : l.cap_dn;
 	let qf = l['h' + fam].factor_s ?? 1;
-	if (!by_headroom) return cap * qf;
 	let used = up ? max(l.tx_avg ?? 0, l.tx_mbps ?? 0) : max(l.rx_avg ?? 0, l.rx_mbps ?? 0);
+	// a link bloating while it carries traffic is full now, whatever its
+	// (slowly learned) capacity says: count it at what it carries
+	if (link_loaded(l) && used > 0) cap = min(cap, used * 1.1);
+	if (!by_headroom) return cap * qf;
 	return max(cap * 0.05, cap - used) * qf;
 }
 
@@ -805,7 +808,7 @@ function weights(fam, cand, up, by_headroom) {
 	let sum = 0;
 	for (let b in base) sum += b;
 	if (sum <= 0) { res[0] = BUCKETS; return res; }
-	let pct = map(base, (b) => 100 * b / sum);
+	let pct = map(base, (b) => 100.0 * b / sum);
 	if (G.weight_mode == 'auto' && (0 in cand)) {
 		// the main WAN keeps min_weight, extra links at most max_weight
 		for (let pass = 0; pass < 3; pass++) {
@@ -911,10 +914,15 @@ function recompute(force, measure_busy) {
 			maxdiff = max(maxdiff, a < 0 ? -a : a, b < 0 ? -b : b);
 		}
 		// hysteresis: auto weights move by >= min_step points, at most every
-		// hold_time s (bypassed when link membership or saturation state changes)
+		// hold_time s (bypassed when link membership or saturation state
+		// changes, or a link's quality fell sharply: a bloating link must
+		// stop taking new connections now, not after hold_time)
 		let held = time() - (last_weights_at[fam] ?? 0) < G.hold_time;
+		let qdrop = false;
+		for (let l in links)
+			if ((l['qa' + fam] ?? 1) - (l['h' + fam].factor_s ?? 1) >= 0.2) qdrop = true;
 		let apply = !!force || members_changed || busy_changed || (G.weight_mode == 'fixed' && maxdiff > 0) ||
-			(!held && maxdiff * 100 / BUCKETS >= G.min_step);
+			((!held || qdrop) && maxdiff * 100 / BUCKETS >= G.min_step);
 		if (apply && maxdiff > 0) {
 			changed = true;
 			for (let i = 0; i < length(links); i++) {
@@ -922,6 +930,7 @@ function recompute(force, measure_busy) {
 				links[i]['wu' + fam] = wu[i];
 			}
 			last_weights_at[fam] = time();
+			for (let l in links) l['qa' + fam] = l['h' + fam].factor_s ?? 1;
 			log(`IPv${fam} weights down/up: ` + join(' ', map(links, (l) => `${l.name}=${l['wd' + fam] * 100 / BUCKETS}/${l['wu' + fam] * 100 / BUCKETS}%`)), !(members_changed || busy_changed));
 		}
 		last_members[fam] = mem;
@@ -1002,6 +1011,19 @@ function parse_probe(out) {
 	return res;
 }
 
+// link quality 1 = fine, down to 0.25: latency above rtt_bad, latency
+// inflated over the link's own idle baseline by more than rtt_load
+// (bufferbloat: a phone at 50 ms idle running at 500 ms), loss above loss_bad
+function quality(h) {
+	// ucode `/` on two integers truncates: keep these ratios in floating point
+	let qf = 1.0, rtt = 1.0 * (h.rtt ?? 0);
+	if (rtt > G.rtt_bad) qf = G.rtt_bad / rtt;
+	if (h.base != null && rtt > h.base + G.rtt_load)
+		qf = min(qf, (h.base + G.rtt_load) / rtt);
+	if (h.loss > G.loss_bad) qf *= G.loss_bad / (1.0 * h.loss);
+	return max(0.25, qf);
+}
+
 function health_update(res) {
 	let changed = false;
 	for (let l in links) {
@@ -1016,7 +1038,7 @@ function health_update(res) {
 			let r = res[l.name + '/' + fam];
 			if (!r) continue;
 			let ok = r.recv > 0;
-			let loss = 100 * (r.sent - r.recv) / r.sent;
+			let loss = 100.0 * (r.sent - r.recv) / r.sent;
 			if (alive && h.state == 'up') {
 				if (!ok) { ok = true; loss = 0; }
 				else if (loss > 0) loss = 0;
@@ -1041,13 +1063,12 @@ function health_update(res) {
 				h.fails++; h.oks = 0;
 				if (h.state != 'down' && (h.fails >= G.fail_count || h.state == 'unknown' && h.fails >= 2)) h.state = 'down';
 			}
-			// quality: 1 = fine, down to 0.25 with latency above rtt_bad or
-			// loss above loss_bad; smoothed (~1 min) for the weights
-			let qf = 1;
-			if ((h.rtt ?? 0) > G.rtt_bad) qf = G.rtt_bad / h.rtt;
-			if (h.loss > G.loss_bad) qf *= G.loss_bad / h.loss;
-			h.factor = h.state == 'up' ? max(0.25, qf) : 0;
-			h.factor_s = (h.factor_s == null || !h.factor) ? h.factor : h.factor_s * 0.8 + h.factor * 0.2;
+			h.factor = h.state == 'up' ? quality(h) : 0;
+			// smoothed for the weights: falls fast (a bloating link stops
+			// taking new connections within a round), recovers in ~1 min
+			if (h.factor_s == null || !h.factor) h.factor_s = h.factor;
+			else if (h.factor < h.factor_s) h.factor_s = h.factor_s * 0.4 + h.factor * 0.6;
+			else h.factor_s = h.factor_s * 0.8 + h.factor * 0.2;
 			h.degraded = h.state == 'up' && h.factor_s < 0.9;
 			if (before != h.state) {
 				changed = true;
@@ -1417,13 +1438,14 @@ function set_cfg(a) {
 if (getenv('LINKPOOL_TEST'))
 	exit(include(getenv('LINKPOOL_TEST'), {
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
-		learn_capacity, expand6, parse_v6_pfx, lan_v6_src, lan_src, ip4_int, flows_apply, byte_delta,
+		learn_capacity, quality, expand6, parse_v6_pfx, lan_v6_src, lan_src, ip4_int, flows_apply, byte_delta,
 		set_lan4: (n) => { lan4_nets = n; },
 		parse_probe, parse_ethtool_bytes, nft_objects, render,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
 
 fs.mkdir(RUN);
+system(`rm -rf ${RUN}/probe.out.d* ${RUN}/flows.out.new 2>/dev/null`);  // leftovers of a killed run
 uloop.init();
 bus = connect();
 if (!bus) { warn('linkpool: no ubus\n'); exit(1); }

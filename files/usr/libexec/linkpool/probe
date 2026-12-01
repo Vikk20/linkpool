@@ -6,8 +6,8 @@
 # comes back, 3 to target2 (one rate-limiting address does not fail a link).
 # All probes run in parallel; OUT gets "@@ name family" + the ping output.
 out=$1; shift
-tmp="$out.d"
-rm -rf "$tmp"; mkdir -p "$tmp"
+tmp="$out.d.$$"   # per run: an orphaned probe never touches a newer one
+mkdir -p "$tmp"
 adapt=""
 ping -V 2>&1 | grep -qi iputils && adapt="-A"
 

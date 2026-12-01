@@ -120,7 +120,7 @@ Prebuilt: download `linkpool-<version>.apk` from the
 [releases](https://github.com/Vikk20/linkpool/releases), then on the router
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.2.6-r1.apk
+apk add --allow-untrusted ./linkpool-1.2.7-r1.apk
 ```
 
 It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no

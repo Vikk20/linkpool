@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.7] - 2026-12-02
+
+### Fixed
+- Link quality now also penalises latency inflated over the link's own idle baseline (`rtt_load`), not only absolute `rtt_bad`: a phone idling at 50 ms that bloats to 500 ms under load stops taking most new connections (live test: it was given 90% while saturated at ~20 Mbit/s). The smoothed factor falls within a round and recovers over ~1 min; a bloating link carrying traffic is weighted at what it carries rather than its slowly learned capacity, and a sharp quality drop (factor -0.2) bypasses `hold_time` (live test: weights took ~50 s to react before).
+- ucode integer division truncates (`20/40 == 0`): quality, loss and weight ratios now use floating point.
+- `test/check.sh` / CI now fail when a unit test fails (the failure count was not propagated).
+- `probe` uses a per-run temp directory: a probe orphaned by a daemon restart deleted the new daemon's probe directory ("can't create ...probe.out.d/...: nonexistent directory", links stuck in "checking" for a round).
+
 ## [1.2.6] - 2026-12-02
 
 ### Fixed

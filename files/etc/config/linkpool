@@ -40,7 +40,8 @@ config global 'global'
 	# a link receiving more than this (kbit/s) is alive whatever its pings
 	# say (ICMP rate limits, loss under load); 0 = pings only
 	option alive_kbps '1000'
-	# a link above these is "degraded" and gets a quarter of its share
+	# a link above these (or rtt_load over its own idle latency) is "degraded":
+	# its share shrinks in proportion, down to a quarter
 	option rtt_bad '400'
 	# latency over the idle baseline that marks a busy link as at capacity
 	# (the learned capacity of its busy direction then moves down)
