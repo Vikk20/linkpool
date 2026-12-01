@@ -9,12 +9,15 @@ NAME=linkpool
 VERSION=$(sed -n 's/^PKG_VERSION:=//p' Makefile)-r$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
 DEPENDS=$(sed -n 's/^PKG_APK_DEPENDS:=//p' Makefile)
 APK=${APK:-apk}
-"$APK" --version 2>/dev/null | grep -q "apk-tools 3" || { echo "need apk-tools v3 (apk mkpkg); set APK=" >&2; exit 1; }
+"$APK" mkpkg --help 2>&1 | grep -q -- '--info' || {
+	echo "need apk-tools 3 with 'apk mkpkg' (OpenWrt's own apk is built without it; build on a PC or in alpine:edge, or set APK=)" >&2
+	exit 1
+}
 
 B=build; R=$B/root; S=$B/scripts
 rm -rf "$B"; mkdir -p "$R" "$S" dist
 cp -a files/. "$R/"
-find "$R" -name '.gitkeep' -delete
+find "$R" -name '.gitkeep' -exec rm -f {} +
 chmod 0755 "$R"/etc/init.d/* "$R"/etc/hotplug.d/*/* "$R"/etc/uci-defaults/* \
 	"$R"/usr/libexec/linkpool/* "$R"/usr/sbin/*
 

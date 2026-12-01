@@ -76,7 +76,9 @@ prefix request) on `usb0` if missing, adds them to the `wan` zone, adds the
 two fw4 includes and starts the service. Plug in the phone and turn on USB
 tethering.
 
-From source, without an SDK (needs apk-tools 3 with `apk mkpkg`):
+From source, without an SDK (needs apk-tools 3 with `apk mkpkg`, e.g. on a
+Linux PC or in an `alpine:edge` container; the `apk` on OpenWrt itself is
+built without `mkpkg`):
 
 ```sh
 ./build-apk.sh            # -> dist/linkpool-<version>.apk
