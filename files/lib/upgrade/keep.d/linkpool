@@ -1,0 +1,10 @@
+/etc/config/linkpool
+# program files too, so a hand-installed package survives sysupgrade
+/etc/init.d/linkpool
+/etc/rc.d/S95linkpool
+/etc/rc.d/K10linkpool
+/etc/hotplug.d/iface/95-linkpool
+/etc/hotplug.d/net/35-linkpool
+/usr/libexec/linkpool/
+/usr/sbin/linkpool
+/usr/share/rpcd/acl.d/linkpool.json

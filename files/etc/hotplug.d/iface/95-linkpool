@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# linkpool: re-read links right away on any interface event (gateway,
+# prefix or device may change on every replug)
+case "$ACTION" in
+ifup|ifdown|ifupdate|ifup-failed) ubus -t 2 call linkpool kick >/dev/null 2>&1 & ;;
+esac
+exit 0

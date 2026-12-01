@@ -1,0 +1,13 @@
+{
+	"linkpool": {
+		"description": "linkpool multi-uplink load balancing: status and settings",
+		"read": {
+			"ubus": { "linkpool": [ "status" ] },
+			"uci": [ "linkpool" ]
+		},
+		"write": {
+			"ubus": { "linkpool": [ "set", "reload" ] },
+			"uci": [ "linkpool" ]
+		}
+	}
+}

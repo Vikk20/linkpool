@@ -1,0 +1,903 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// linkpoold: per-connection load balancing of LAN traffic across the main
+// WAN and extra uplinks (phone USB tethering), net-merge style, no server.
+//
+// A new LAN connection picks a link once (nft ct mark bit per link, 0x0N000000);
+// the mark routes it through the link's table (ip rule 5100 -> table 199+N).
+// Unmarked = main WAN (main table). Links are health checked (ping through the
+// link, latency + loss); unhealthy links get no new connections; weights are
+// rebuilt into an nft vmap of 20 buckets without a fw4 reload.
+//
+// ubus: linkpool status | set {...} | reload | kick
+'use strict';
+
+import * as uloop from 'uloop';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const RUN = '/var/run/linkpool';
+const NFT_INC = RUN + '/fw4.nft';
+const LIBEXEC = '/usr/libexec/linkpool';
+const MASK = 0x0f000000;
+const BUCKETS = 20;
+const PRIO_SUPPRESS = 5099, PRIO_MARK = 5100, PRIO_DNS = 5101, PRIO_SRC = 5102;
+const SKIP4 = [ '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
+	'172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4' ];
+const SKIP6 = [ '::/128', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8', 'fd7a:115c:a1e0::/48' ];
+
+let G = {};
+let links = [];          // [0] = main WAN, then extra links
+let bus;
+let applied_nft = null;  // last nft body applied
+let applied_rules = { '4': null, '6': null };
+let lan_prefixes = [];
+let probing = false, pmtu_busy = {};
+let last_tick = 0, last_probe = 0;
+let flows_total = 0;
+let events = [];         // recent state changes (for status)
+let dnsmasq_sig = null;
+
+function log(msg) {
+	system(['logger', '-t', 'linkpool', msg]);
+	push(events, { t: time(), msg });
+	if (length(events) > 20)
+		shift(events);
+}
+
+function sh(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function q(s) { return "'" + replace('' + s, "'", "'\\''") + "'"; }
+
+function as_list(v) {
+	if (v == null) return [];
+	if (type(v) == 'array') return v;
+	return filter(split(trim('' + v), /\s+/), (x) => length(x));
+}
+
+function num(v, d) { let n = +v; return (v == null || v === '' || n != n) ? d : n; }
+
+function hex8(n) { return sprintf('0x%08x', n); }
+
+/* ------------------------------------------------------------ config */
+
+function new_health() { return { state: 'unknown', fails: 0, oks: 0, rtt: null, loss: 0, avail: false, last: null }; }
+
+function load_cfg() {
+	let c = cursor();
+	let g = c.get_all('linkpool', 'global') ?? {};
+	G = {
+		enabled: g.enabled != '0',
+		scope: g.scope == 'hosts' ? 'hosts' : 'lan',
+		lan_device: g.lan_device ?? 'br-lan',
+		balance: (g.balance in [ 'dest', 'conn', 'host' ]) ? g.balance : 'dest',
+		weight_mode: g.weight_mode == 'fixed' ? 'fixed' : 'auto',
+		interval: max(5, num(g.interval, 10)),
+		fail_count: max(1, num(g.fail_count, 3)),
+		ok_count: max(1, num(g.ok_count, 2)),
+		rtt_bad: num(g.rtt_bad, 400),
+		loss_bad: num(g.loss_bad, 20),
+		probe4: as_list(g.probe4 ?? [ '1.1.1.1', '8.8.8.8' ]),
+		probe6: as_list(g.probe6 ?? [ '2606:4700:4700::1111', '2001:4860:4860::8888' ]),
+		bulk_domain: as_list(g.bulk_domain),
+		bulk_conns: max(0, num(g.bulk_conns, 6)),
+		exclude_host: map(as_list(g.exclude_host), lc),
+		exclude_dest: as_list(g.exclude_dest),
+		exclude_domain: as_list(g.exclude_domain),
+		host: map(as_list(g.host), lc),
+		router_failover: g.router_failover != '0',
+	};
+
+	let old = {};
+	for (let l in links) old[l.name] = l;
+	let out = [];
+	c.foreach('linkpool', 'main', (s) => {
+		if (length(out)) return;
+		push(out, { name: s['.name'], main: true, index: 0, label: s.label ?? 'WAN',
+			iface4: s.iface4 ?? 'wan', iface6: s.iface6 ?? 'wan_6',
+			stats_method: s.stats_method ?? 'netdev', stats_device: s.stats_device,
+			capacity: num(s.capacity, 100), weight: num(s.weight, 50),
+			min_weight: num(s.min_weight, 0), max_weight: 100 });
+	});
+	if (!length(out))
+		push(out, { name: 'wan', main: true, index: 0, label: 'WAN', iface4: 'wan', iface6: 'wan_6',
+			stats_method: 'netdev', capacity: 100, weight: 50, min_weight: 0, max_weight: 100 });
+	let used = {};
+	c.foreach('linkpool', 'link', (s) => {
+		let idx = int(s.index ?? 0);
+		if (s.enabled == '0' || idx < 1 || idx > 15 || used[idx]) return;
+		used[idx] = true;
+		push(out, { name: s['.name'], main: false, index: idx, label: s.label ?? s['.name'],
+			iface4: s.iface4, iface6: s.iface6, stats_method: 'netdev',
+			capacity: num(s.capacity, 100), weight: num(s.weight, 50),
+			min_weight: 0, max_weight: num(s.max_weight, 100),
+			mtu_cfg: s.mtu ?? 'auto', mtu_default: num(s.mtu_default, 1400) });
+	});
+	for (let l in out) {
+		let o = old[l.name];
+		l.mark = l.index << 24;
+		l.table = 199 + l.index;
+		// runtime state carried over a reload
+		for (let k in [ 'dev', 'up4', 'up6', 'gw4', 'gw6', 'addr4', 'addr6', 'h4', 'h6', 'rx', 'tx',
+		                'rx_bps', 'tx_bps', 'peak', 'mtu4', 'mtu6', 'mtu_key', 'w4', 'w6', 'flows', 'since' ])
+			l[k] = o?.[k];
+		l.h4 ??= new_health(); l.h6 ??= new_health();
+		l.w4 ??= l.main ? BUCKETS : 0; l.w6 ??= l.main ? BUCKETS : 0;
+		l.peak ??= 0; l.flows ??= 0; l.rx_bps ??= 0; l.tx_bps ??= 0;
+	}
+	links = out;
+}
+
+/* ------------------------------------------------------------ reading */
+
+function find_iface(dump, name) {
+	if (!name) return null;
+	for (let i in dump) if (i.interface == name) return i;
+	return null;
+}
+
+function default_gw(ifs, fam) {
+	for (let r in (ifs?.route ?? []))
+		if (r.mask == 0 && (fam == 4 ? r.target == '0.0.0.0' : r.target == '::'))
+			return r.nexthop;
+	return null;
+}
+
+function read_ifaces() {
+	let dump = bus.call('network.interface', 'dump')?.interface ?? [];
+	let lan = find_iface(dump, 'lan');
+	let pfx = [];
+	for (let a in (lan?.['ipv6-prefix-assignment'] ?? []))
+		push(pfx, `${a.address}/${a.mask}`);
+	for (let i in dump)
+		for (let a in (i['ipv6-prefix'] ?? []))
+			push(pfx, `${a.address}/${a.mask}`);
+	lan_prefixes = sort(uniq(pfx));
+
+	for (let l in links) {
+		let i4 = find_iface(dump, l.iface4), i6 = find_iface(dump, l.iface6);
+		let dev = (i4?.up && i4.l3_device) || (i6?.up && i6.l3_device) || null;
+		if (dev && !fs.access(`/sys/class/net/${dev}`)) dev = null;
+		let gw4 = (dev && i4?.up) ? default_gw(i4, 4) : null;
+		let gw6 = (dev && i6?.up) ? default_gw(i6, 6) : null;
+		let a4 = i4?.['ipv4-address']?.[0]?.address;
+		let a6 = null;
+		for (let a in (i6?.['ipv6-address'] ?? []))
+			if (!match(a.address, /^f[cdef]/i)) { a6 = a.address; break; }
+		if (l.main) {
+			// main WAN: the kernel routes it (main table); up = has a default route
+			l.up4 = !!(dev && i4?.up && (gw4 || i4.proto == 'pppoe'));
+			l.up6 = !!(i6?.up && a6);
+		} else {
+			l.up4 = !!(dev && gw4 && a4);
+			l.up6 = !!(dev && gw6 && a6);
+		}
+		if (dev != l.dev || gw4 != l.gw4 || gw6 != l.gw6)
+			if (l.dev || dev)
+				log(`${l.name}: device ${dev ?? '-'} gw4 ${gw4 ?? '-'} gw6 ${gw6 ?? '-'}`);
+		if (dev != l.dev) l.since = time();
+		l.dev = dev; l.gw4 = gw4; l.gw6 = gw6; l.addr4 = l.up4 ? a4 : null; l.addr6 = l.up6 ? a6 : null;
+		if (l.main && l.up4) l.addr4 = a4;
+		for (let f in [ '4', '6' ]) {
+			let h = l['h' + f];
+			let av = l['up' + f];
+			if (!av && h.avail) { h.state = 'down'; h.fails = 0; h.oks = 0; h.rtt = null; }
+			if (!av && h.state == 'unknown') h.state = 'down';
+			if (av && !h.avail) { h.state = 'unknown'; h.fails = 0; h.oks = 0; h.loss = 0; h.rtt = null; }
+			h.avail = av;
+		}
+	}
+}
+
+function read_bytes(l) {
+	if (l.main && l.stats_method == 'ethtool' && l.stats_device) {
+		let out = sh(`ethtool -S ${q(l.stats_device)} 2>/dev/null`);
+		let rx = match(out, /\n\s*RxBytes: ([0-9]+)/), tx = match(out, /\n\s*TxBytes: ([0-9]+)/);
+		if (rx && tx) return [ +rx[1], +tx[1] ];
+	}
+	let dev = l.main ? (l.dev ?? l.stats_device) : l.dev;
+	if (!dev) return null;
+	let rx = fs.readfile(`/sys/class/net/${dev}/statistics/rx_bytes`);
+	let tx = fs.readfile(`/sys/class/net/${dev}/statistics/tx_bytes`);
+	return (rx == null || tx == null) ? null : [ +trim(rx), +trim(tx) ];
+}
+
+function read_rates(dt) {
+	for (let l in links) {
+		let b = read_bytes(l);
+		if (!b) { l.rx = l.tx = null; l.rx_bps = l.tx_bps = 0; continue; }
+		if (l.rx != null && dt > 0 && b[0] >= l.rx && b[1] >= l.tx) {
+			l.rx_bps = int((b[0] - l.rx) * 8 / dt);
+			l.tx_bps = int((b[1] - l.tx) * 8 / dt);
+		}
+		l.rx = b[0]; l.tx = b[1];
+		let mbps = l.rx_bps / 1e6;
+		l.peak = max(l.peak * 0.995, mbps);
+	}
+}
+
+function read_flows() {
+	let cnt = {}, total = 0;
+	let f = fs.open('/proc/net/nf_conntrack', 'r');
+	if (!f) return;
+	let line;
+	while ((line = f.read('line')) != null && length(line)) {
+		total++;
+		let m = match(line, /mark=([0-9]+)/);
+		let idx = m ? ((+m[1] & MASK) >> 24) : 0;
+		if (idx) { cnt[idx] = (cnt[idx] ?? 0) + 1; continue; }
+		// main: LAN-originated flows to public addresses
+		let d = match(line, / dst=([^ ]+)/), s = match(line, / src=([^ ]+)/);
+		if (!d || !s) continue;
+		if (match(d[1], /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|22[4-9]\.|2[3-5][0-9]\.|f[cdef]|::1)/i))
+			continue;
+		if (!match(s[1], /^(192\.168\.|10\.|172\.)/) && !match(s[1], /:/))
+			continue;
+		cnt[0] = (cnt[0] ?? 0) + 1;
+	}
+	f.close();
+	flows_total = total;
+	for (let l in links) l.flows = cnt[l.index] ?? 0;
+}
+
+/* ------------------------------------------------------------ routing */
+
+function want_rules(fam) {
+	let r = [], ok = {};
+	for (let l in links) {
+		if (l.main || !l.dev) continue;
+		let gw = l['gw' + fam];
+		let a = fam == '4' ? l.addr4 : l.addr6;
+		if (!gw || !a) continue;
+		ok[l.name] = true;
+		let fm = `${hex8(l.mark)}/${hex8(MASK)}`;
+		push(r, `priority ${PRIO_SUPPRESS} fwmark ${fm} lookup main suppress_prefixlength 0`);
+		push(r, `priority ${PRIO_MARK} fwmark ${fm} lookup ${l.table}`);
+		push(r, `priority ${PRIO_SRC} from ${a} lookup ${l.table}`);
+	}
+	// main WAN without internet: the router's own DNS/NTP out a healthy link
+	if (fam == '4' && G.router_failover && G.enabled && links[0].h4.state == 'down') {
+		for (let l in links)
+			if (!l.main && ok[l.name] && l.h4.state == 'up') {
+				push(r, `priority ${PRIO_DNS} iif lo ipproto udp dport 53 lookup ${l.table}`);
+				push(r, `priority ${PRIO_DNS} iif lo ipproto tcp dport 53 lookup ${l.table}`);
+				push(r, `priority ${PRIO_DNS} iif lo ipproto udp dport 123 lookup ${l.table}`);
+				break;
+			}
+	}
+	return { r, ok };
+}
+
+function count_rules(fam) {
+	let n = 0;
+	for (let ln in split(sh(`ip -${fam} rule show 2>/dev/null`), '\n')) {
+		let m = match(ln, /^([0-9]+):/);
+		if (m && +m[1] >= PRIO_SUPPRESS && +m[1] <= PRIO_SRC) n++;
+	}
+	return n;
+}
+
+function reconcile_rules() {
+	for (let fam in [ '4', '6' ]) {
+		// routes: table per link
+		for (let l in links) {
+			if (l.main) continue;
+			let gw = l['gw' + fam], tbl = sh(`ip -${fam} route show table ${l.table} 2>/dev/null`);
+			if (l.dev && gw && (fam == '4' ? l.addr4 : l.addr6)) {
+				if (index(replace(tbl, /\n/g, ' \n'), `default via ${gw} dev ${l.dev} `) < 0) {
+					system(`ip -${fam} route flush table ${l.table} 2>/dev/null; ip -${fam} route replace default via ${gw} dev ${l.dev} table ${l.table}`);
+				}
+			} else if (length(trim(tbl))) {
+				system(`ip -${fam} route flush table ${l.table} 2>/dev/null`);
+			}
+		}
+		let wr = want_rules(fam), r = wr.r, ok = wr.ok;
+		let key = join('\n', r);
+		if (applied_rules[fam]?.key == key && count_rules(fam) == length(r)) {
+			applied_rules[fam] = { ...ok, key };
+			continue;
+		}
+		let cmd = '';
+		for (let p in [ PRIO_SUPPRESS, PRIO_MARK, PRIO_DNS, PRIO_SRC ])
+			cmd += `while ip -${fam} rule del priority ${p} 2>/dev/null; do :; done; `;
+		for (let x in r) cmd += `ip -${fam} rule add ${x}; `;
+		system(cmd);
+		applied_rules[fam] = { ...ok, key };
+	}
+}
+
+function teardown_rules() {
+	for (let fam in [ '4', '6' ]) {
+		let cmd = '';
+		for (let p in [ PRIO_SUPPRESS, PRIO_MARK, PRIO_DNS, PRIO_SRC ])
+			cmd += `while ip -${fam} rule del priority ${p} 2>/dev/null; do :; done; `;
+		for (let l in links) if (!l.main) cmd += `ip -${fam} route flush table ${l.table} 2>/dev/null; `;
+		system(cmd);
+	}
+}
+
+/* ------------------------------------------------------------ nftables */
+
+function vmap(w) {
+	// bucket ranges -> verdicts; main = return (unmarked)
+	let parts = [], start = 0;
+	for (let i = 0; i < length(links); i++) {
+		let n = w[i];
+		if (n <= 0) continue;
+		let end = start + n - 1;
+		let rng = start == end ? `${start}` : `${start}-${end}`;
+		push(parts, `${rng} : ` + (links[i].main ? 'return' : `jump lp_l${links[i].index}`));
+		start = end + 1;
+	}
+	return length(parts) ? `vmap { ${join(', ', parts)} }` : null;
+}
+
+function set_decl(name, t, flags, elems) {
+	let s = `\tset ${name} {\n\t\ttype ${t};\n`;
+	if (flags) s += `\t\t${flags}\n`;
+	if (length(elems)) s += `\t\telements = { ${join(', ', elems)} }\n`;
+	return s + '\t}\n';
+}
+
+function split_fam(list) {
+	let v4 = [], v6 = [];
+	for (let x in list) push(index(x, ':') >= 0 ? v6 : v4, x);
+	return { v4, v6 };
+}
+
+function nft_body() {
+	let lan = G.lan_device;
+	let sf = split_fam(G.exclude_dest), x4 = sf.v4, x6 = sf.v6;
+	let b = '';
+	b += set_decl('lp_hosts', 'ether_addr', null, G.host);
+	b += set_decl('lp_xhosts', 'ether_addr', null, G.exclude_host);
+	b += set_decl('lp_skip4', 'ipv4_addr', 'flags interval; auto-merge;', [ ...SKIP4, ...x4 ]);
+	b += set_decl('lp_skip6', 'ipv6_addr', 'flags interval; auto-merge;', [ ...SKIP6, ...lan_prefixes, ...x6 ]);
+	for (let n in [ 'lp_bulk4', 'lp_xdom4' ]) b += set_decl(n, 'ipv4_addr', 'flags timeout; timeout 2h;', []);
+	for (let n in [ 'lp_bulk6', 'lp_xdom6' ]) b += set_decl(n, 'ipv6_addr', 'flags timeout; timeout 2h;', []);
+	b += set_decl('lp_cnt4', 'ether_addr . ipv4_addr', 'size 16384; flags dynamic;', []);
+	b += set_decl('lp_cnt6', 'ether_addr . ipv6_addr', 'size 16384; flags dynamic;', []);
+
+	for (let l in links) {
+		if (l.main) continue;
+		let m = hex8(l.mark);
+		b += `\tchain lp_l${l.index} {\n\t\tct mark set ct mark | ${m} meta mark set meta mark | ${m}\n\t}\n`;
+	}
+	b += '\tchain lp_restore {\n';
+	for (let l in links)
+		if (!l.main)
+			b += `\t\tct mark & ${hex8(MASK)} == ${hex8(l.mark)} meta mark set meta mark | ${hex8(l.mark)} return\n`;
+	b += '\t}\n';
+
+	let key4, key6;
+	if (G.balance == 'conn') key4 = key6 = 'numgen inc mod 20';
+	else if (G.balance == 'host') key4 = key6 = 'jhash ether saddr mod 20 seed 0x7e7e';
+	else { key4 = 'jhash ether saddr . ip daddr mod 20 seed 0x7e7e'; key6 = 'jhash ether saddr . ip6 daddr mod 20 seed 0x7e7e'; }
+	let v4 = vmap(map(links, (l) => l.w4)), v6 = vmap(map(links, (l) => l.w6));
+	b += `\tchain lp_bal4 {\n` + (v4 ? `\t\t${key4} ${v4}\n` : '') + '\t}\n';
+	b += `\tchain lp_bal6 {\n` + (v6 ? `\t\t${key6} ${v6}\n` : '') + '\t}\n';
+	b += `\tchain lp_rnd4 {\n` + (v4 ? `\t\tnumgen inc mod 20 ${v4}\n` : '') + '\t}\n';
+	b += `\tchain lp_rnd6 {\n` + (v6 ? `\t\tnumgen inc mod 20 ${v6}\n` : '') + '\t}\n';
+
+	b += '\tchain lp_pre {\n\t\ttype filter hook prerouting priority mangle + 1; policy accept;\n';
+	b += `\t\tiifname != "${lan}" return\n`;
+	b += `\t\tct mark & ${hex8(MASK)} != 0 goto lp_restore\n`;
+	if (G.enabled) {
+		b += '\t\tct state != new return\n';
+		b += '\t\tmeta mark & 0x00ff0000 != 0 return comment "pbr / VPN / Tailscale steered"\n';
+		b += '\t\tfib daddr type { local, broadcast, multicast, anycast } return\n';
+		b += '\t\tip daddr @lp_skip4 return\n\t\tip6 daddr @lp_skip6 return\n';
+		b += '\t\tether saddr @lp_xhosts return\n';
+		b += '\t\tip daddr @lp_xdom4 return\n\t\tip6 daddr @lp_xdom6 return\n';
+		if (G.scope == 'hosts') b += '\t\tether saddr != @lp_hosts return\n';
+		if (G.balance == 'conn') {
+			b += '\t\tmeta nfproto ipv4 goto lp_rnd4\n\t\tmeta nfproto ipv6 goto lp_rnd6\n';
+		} else {
+			b += '\t\tip daddr @lp_bulk4 goto lp_rnd4\n\t\tip6 daddr @lp_bulk6 goto lp_rnd6\n';
+			// a device with more than bulk_conns connections to one address
+			// (a multi-connection download; browsers keep to 6 per host):
+			// the rest of them spread per connection
+			if (G.bulk_conns > 0) {
+				b += `\t\tadd @lp_cnt4 { ether saddr . ip daddr ct count over ${G.bulk_conns} } goto lp_rnd4\n`;
+				b += `\t\tadd @lp_cnt6 { ether saddr . ip6 daddr ct count over ${G.bulk_conns} } goto lp_rnd6\n`;
+			}
+			b += '\t\tmeta nfproto ipv4 goto lp_bal4\n\t\tmeta nfproto ipv6 goto lp_bal6\n';
+		}
+	}
+	b += '\t}\n';
+
+	b += '\tchain lp_nat {\n\t\ttype nat hook postrouting priority srcnat - 1; policy accept;\n';
+	for (let l in links)
+		if (!l.main && l.dev) b += `\t\toifname "${l.dev}" masquerade\n`;
+	b += '\t}\n';
+
+	b += '\tchain lp_mss {\n\t\ttype filter hook forward priority mangle; policy accept;\n';
+	for (let l in links) {
+		if (l.main || !l.dev) continue;
+		for (let e in [ [ 'ipv4', l.mtu4, 40 ], [ 'ipv6', l.mtu6, 60 ] ]) {
+			let f = e[0], m = e[1], o = e[2];
+			if (!m) continue;
+			let mss = m - o;
+			for (let d in [ 'oifname', 'iifname' ])
+				b += `\t\t${d} "${l.dev}" meta nfproto ${f} tcp flags & (syn | rst) == syn tcp option maxseg size > ${mss} tcp option maxseg size set ${mss}\n`;
+		}
+	}
+	b += '\t}\n';
+	return b;
+}
+
+const CHAINS = [ 'lp_pre', 'lp_bal4', 'lp_bal6', 'lp_rnd4', 'lp_rnd6', 'lp_restore', 'lp_nat', 'lp_mss' ];
+const SETS = [ 'lp_hosts', 'lp_xhosts', 'lp_skip4', 'lp_skip6', 'lp_cnt4', 'lp_cnt6' ];
+const DYNSETS = [ 'lp_bulk4', 'lp_bulk6', 'lp_xdom4', 'lp_xdom6' ];
+
+function destroy_script(all) {
+	let s = '';
+	for (let c in CHAINS) s += `destroy chain inet fw4 ${c}\n`;
+	for (let i = 1; i <= 15; i++) s += `destroy chain inet fw4 lp_l${i}\n`;
+	for (let n in SETS) s += `destroy set inet fw4 ${n}\n`;
+	if (all) for (let n in DYNSETS) s += `destroy set inet fw4 ${n}\n`;
+	return s;
+}
+
+function nft_run(script) {
+	fs.writefile(RUN + '/apply.nft', script);
+	let out = sh(`nft -f ${RUN}/apply.nft 2>&1`);
+	return length(trim(out)) ? out : null;
+}
+
+function fix_flowtable() {
+	// software flow offload breaks IPv6 masquerade over the tether netdev:
+	// keep extra-link devices out of fw4's flowtable
+	let j = json(sh('nft -j list flowtable inet fw4 ft 2>/dev/null') || '{}');
+	let devs = [];
+	for (let o in (j?.nftables ?? [])) if (o.flowtable) devs = o.flowtable.dev ?? [];
+	if (type(devs) == 'string') devs = [ devs ];
+	for (let l in links)
+		if (!l.main && l.dev && (l.dev in devs))
+			system(`nft delete flowtable inet fw4 ft "{ devices = { ${l.dev} }; }" 2>/dev/null`);
+	let names = [];
+	for (let l in links) if (!l.main && l.dev) push(names, l.dev);
+	fs.writefile(RUN + '/devs', join('\n', names) + '\n');
+}
+
+function nft_present() {
+	return system('nft list chain inet fw4 lp_pre >/dev/null 2>&1') == 0;
+}
+
+function apply_nft(force) {
+	let body = nft_body();
+	if (!force && body == applied_nft && nft_present()) return true;
+	fs.writefile(NFT_INC + '.tmp', body);
+	fs.rename(NFT_INC + '.tmp', NFT_INC);
+	let s = '';
+	for (let n in DYNSETS) {
+		let t = substr(n, -1) == '4' ? 'ipv4_addr' : 'ipv6_addr';
+		s += `add set inet fw4 ${n} { type ${t}; flags timeout; timeout 2h; }\n`;
+	}
+	let err = nft_run(destroy_script(false) + s + 'table inet fw4 {\n' +
+		replace(body, /\tset lp_(bulk|xdom)[46] \{[^}]*\}\n/g, '') + '}\n');
+	if (err) {
+		warn(`linkpool: nft apply failed, retrying clean: ${err}\n`);
+		err = nft_run(destroy_script(true) + 'table inet fw4 {\n' + body + '}\n');
+	}
+	if (err) {
+		log(`nft apply failed: ${trim(err)}`);
+		applied_nft = null;
+		return false;
+	}
+	applied_nft = body;
+	fix_flowtable();
+	return true;
+}
+
+function teardown_nft() {
+	nft_run(destroy_script(true));
+	fs.unlink(NFT_INC);
+	applied_nft = null;
+}
+
+/* ------------------------------------------------------------ weights */
+
+function quantize(pcts) {
+	// largest remainder: percentages -> BUCKETS buckets
+	let n = length(pcts), out = [], rem = [], used = 0;
+	for (let i = 0; i < n; i++) {
+		let x = pcts[i] * BUCKETS / 100;
+		out[i] = int(x); used += out[i];
+		push(rem, [ x - out[i], i ]);
+	}
+	rem = sort(rem, (a, b) => b[0] - a[0]);
+	for (let k = 0; used < BUCKETS && k < length(rem); k++) {
+		if (rem[k][0] <= 0 && pcts[rem[k][1]] <= 0) continue;
+		out[rem[k][1]]++; used++;
+	}
+	return out;
+}
+
+function weights(fam) {
+	let res = map(links, () => 0);
+	let main_ok = links[0]['h' + fam].state == 'up';
+	let cand = [];
+	for (let i = 0; i < length(links); i++) {
+		let l = links[i], h = l['h' + fam];
+		if (!h.avail || h.state != 'up') continue;
+		if (!l.main && !G.enabled) continue;
+		if (!l.main && !applied_rules[fam]?.[l.name]) continue;  // no route yet
+		push(cand, i);
+	}
+	if (!length(cand) || (length(cand) == 1 && cand[0] == 0)) {
+		res[0] = BUCKETS;
+		return res;
+	}
+	let base = [];
+	for (let i = 0; i < length(links); i++) {
+		let l = links[i], h = l['h' + fam];
+		if (!(i in cand)) { base[i] = 0; continue; }
+		if (G.weight_mode == 'fixed') base[i] = max(0, l.weight);
+		else {
+			base[i] = max(l.capacity, l.peak) * (h.factor ?? 1);
+		}
+	}
+	let sum = 0;
+	for (let b in base) sum += b;
+	if (sum <= 0) { res[0] = BUCKETS; return res; }
+	let pct = map(base, (b) => 100 * b / sum);
+	if (G.weight_mode == 'auto' && main_ok && (0 in cand)) {
+		// never starve the main WAN; cap extra links
+		for (let pass = 0; pass < 3; pass++) {
+			let fixed = 0, free = 0;
+			for (let i = 0; i < length(links); i++) {
+				let l = links[i];
+				if (!(i in cand)) continue;
+				if (l.main && pct[i] < l.min_weight) { pct[i] = l.min_weight; fixed += pct[i]; }
+				else if (!l.main && pct[i] > l.max_weight) { pct[i] = l.max_weight; fixed += pct[i]; }
+				else free += pct[i];
+			}
+			let left = 100 - fixed;
+			if (free <= 0) break;
+			for (let i = 0; i < length(links); i++) {
+				let l = links[i];
+				if (!(i in cand)) continue;
+				if ((l.main && pct[i] == l.min_weight) || (!l.main && pct[i] == l.max_weight)) continue;
+				pct[i] = pct[i] * left / free;
+			}
+		}
+	}
+	return quantize(pct);
+}
+
+function recompute(force) {
+	let changed = !!force;
+	for (let fam in [ '4', '6' ]) {
+		let w = weights(fam);
+		let cur = map(links, (l) => l['w' + fam] ?? 0);
+		let members_changed = false, maxdiff = 0;
+		for (let i = 0; i < length(links); i++) {
+			if ((w[i] > 0) != (cur[i] > 0)) members_changed = true;
+			maxdiff = max(maxdiff, w[i] > cur[i] ? w[i] - cur[i] : cur[i] - w[i]);
+		}
+		// hysteresis: auto weights move only by >= 10 points
+		if (members_changed || maxdiff >= 2 || (G.weight_mode == 'fixed' && maxdiff > 0)) {
+			if (maxdiff > 0) {
+				changed = true;
+				for (let i = 0; i < length(links); i++) links[i]['w' + fam] = w[i];
+				log(`IPv${fam} weights: ` + join(' ', map(links, (l) => `${l.name}=${l['w' + fam] * 100 / BUCKETS}%`)));
+			}
+		}
+	}
+	reconcile_rules();
+	if (changed) apply_nft(false);
+}
+
+/* ------------------------------------------------------------ PMTU */
+
+function start_pmtu() {
+	for (let l in links) {
+		if (l.main || !l.dev) continue;
+		let key = `${l.dev}|${l.gw4}|${l.gw6}|${l.addr4}|${l.addr6}`;
+		if (l.mtu_cfg != 'auto') {
+			l.mtu4 = l.mtu6 = num(l.mtu_cfg, l.mtu_default);
+			l.mtu_key = key;
+			continue;
+		}
+		if (l.mtu_key == key || pmtu_busy[l.name]) continue;
+		if (!(l.h4.state == 'up' || l.h6.state == 'up')) continue;
+		pmtu_busy[l.name] = true;
+		let out = `${RUN}/pmtu.${l.name}`;
+		let name = l.name;
+		uloop.process(LIBEXEC + '/pmtu', [ out, l.dev, l.addr4 ?? '-', l.addr6 ?? '-',
+			G.probe4[0] ?? '1.1.1.1', G.probe6[0] ?? '2606:4700:4700::1111' ], {}, () => {
+			delete pmtu_busy[name];
+			let o = fs.readfile(out) ?? '';
+			for (let x in links) {
+				if (x.name != name) continue;
+				let m4 = match(o, /v4 ([0-9]+)/), m6 = match(o, /v6 ([0-9]+)/);
+				x.mtu4 = m4 ? +m4[1] : (x.addr4 ? x.mtu_default : null);
+				x.mtu6 = m6 ? +m6[1] : (x.addr6 ? x.mtu_default : null);
+				x.mtu_key = key;
+				log(`${name}: path MTU v4 ${x.mtu4 ?? '-'} v6 ${x.mtu6 ?? '-'}` + (m4 || m6 ? '' : ' (default)'));
+			}
+			apply_nft(false);
+		});
+	}
+}
+
+/* ------------------------------------------------------------ health */
+
+function probe_spec() {
+	let specs = [];
+	let r = int(time() / G.interval);
+	for (let l in links) {
+		if (l.up4 && length(G.probe4)) {
+			let bind = l.main ? l.dev : l.addr4;
+			if (bind) push(specs, `${l.name},4,${bind},${G.probe4[r % length(G.probe4)]}`);
+		}
+		if (l.up6 && length(G.probe6) && l.addr6)
+			push(specs, `${l.name},6,${l.addr6},${G.probe6[r % length(G.probe6)]}`);
+	}
+	return specs;
+}
+
+function parse_probe(out) {
+	let res = {};
+	for (let blk in split(out, '@@ ')) {
+		let m = match(blk, /^([^ ]+) ([46])\n/);
+		if (!m) continue;
+		let recv = match(blk, /([0-9]+) packets received/);
+		let sent = match(blk, /([0-9]+) packets transmitted/);
+		let times = map(match(blk, /time=([0-9.]+)/g) ?? [], (x) => +x[1]);
+		times = sort(times, (a, b) => a - b);
+		res[m[1] + '/' + m[2]] = {
+			recv: recv ? +recv[1] : 0,
+			sent: sent ? max(1, +sent[1]) : 3,
+			rtt: length(times) ? times[int(length(times) / 2)] : null
+		};
+	}
+	return res;
+}
+
+function health_update(res) {
+	let changed = false;
+	for (let l in links)
+		for (let f in [ '4', '6' ]) {
+			let h = l['h' + f];
+			if (!h.avail) continue;
+			let r = res[l.name + '/' + f];
+			if (!r) continue;
+			let ok = r.recv > 0;
+			let loss = 100 * (r.sent - r.recv) / r.sent;
+			h.loss = h.last == null ? loss : h.loss * 0.6 + loss * 0.4;
+			if (r.rtt != null) h.rtt = h.rtt == null ? r.rtt : h.rtt * 0.6 + r.rtt * 0.4;
+			h.last = time();
+			let before = h.state;
+			if (ok) {
+				h.oks++; h.fails = 0;
+				if (h.state != 'up' && (h.state == 'unknown' || h.oks >= G.ok_count)) h.state = 'up';
+			} else {
+				h.fails++; h.oks = 0;
+				if (h.state != 'down' && (h.fails >= G.fail_count || h.state == 'unknown' && h.fails >= 2)) h.state = 'down';
+			}
+			// quality factor: 1 = fine; down to 0.25 with latency above rtt_bad
+			// or loss above loss_bad (smooth, so load-induced latency does
+			// not flip a link's share back and forth)
+			let f = 1;
+			if ((h.rtt ?? 0) > G.rtt_bad) f = G.rtt_bad / h.rtt;
+			if (h.loss > G.loss_bad) f *= G.loss_bad / h.loss;
+			h.factor = h.state == 'up' ? max(0.25, f) : 0;
+			h.degraded = h.state == 'up' && h.factor < 0.9;
+			if (before != h.state) {
+				changed = true;
+				log(`${l.name} IPv${f}: ${before} -> ${h.state}` + (h.rtt != null ? sprintf(' (rtt %.0f ms, loss %.0f%%)', h.rtt, h.loss) : ''));
+			}
+		}
+	return changed;
+}
+
+function run_probe() {
+	if (probing) return;
+	let specs = probe_spec();
+	if (!length(specs)) { health_update({}); recompute(false); return; }
+	probing = true;
+	last_probe = time();
+	let out = RUN + '/probe.out';
+	uloop.process(LIBEXEC + '/probe', [ out, ...specs ], {}, () => {
+		probing = false;
+		let ch = health_update(parse_probe(fs.readfile(out) ?? ''));
+		recompute(ch);
+		start_pmtu();
+	});
+}
+
+/* ------------------------------------------------------------ dnsmasq */
+
+function sync_dnsmasq() {
+	// domain sets via dnsmasq nftset (uci dhcp ipset sections)
+	let sig = sprintf('%J', [ G.bulk_domain, G.exclude_domain ]);
+	if (sig == dnsmasq_sig) return;
+	let c = cursor();
+	let changed = false;
+	for (let e in [ [ 'lp_bulk', [ 'lp_bulk4', 'lp_bulk6' ], G.bulk_domain ],
+	                [ 'lp_excl', [ 'lp_xdom4', 'lp_xdom6' ], G.exclude_domain ] ]) {
+		let sec = e[0], names = e[1], doms = e[2];
+		let cur = c.get_all('dhcp', sec);
+		if (!length(doms)) {
+			if (cur) { c.delete('dhcp', sec); changed = true; }
+			continue;
+		}
+		let want = { name: names, domain: doms, table: 'fw4', table_family: 'inet' };
+		if (!cur || sprintf('%J', [ cur.name, cur.domain, cur.table, cur.table_family ]) !=
+		            sprintf('%J', [ want.name, want.domain, want.table, want.table_family ])) {
+			c.set('dhcp', sec, 'ipset');
+			for (let k, v in want) c.set('dhcp', sec, k, v);
+			changed = true;
+		}
+	}
+	if (changed) {
+		c.commit('dhcp');
+		system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 &');
+	}
+	dnsmasq_sig = sig;
+}
+
+function remove_dnsmasq() {
+	let c = cursor(), changed = false;
+	for (let sec in [ 'lp_bulk', 'lp_excl' ])
+		if (c.get('dhcp', sec)) { c.delete('dhcp', sec); changed = true; }
+	if (changed) { c.commit('dhcp'); system('/etc/init.d/dnsmasq reload >/dev/null 2>&1'); }
+}
+
+/* ------------------------------------------------------------ main loop */
+
+function tick() {
+	let now = time();
+	let dt = last_tick ? now - last_tick : 0;
+	last_tick = now;
+	read_ifaces();
+	read_rates(dt);
+	read_flows();
+	reconcile_rules();
+	if (!apply_nft(false)) apply_nft(true);
+	else fix_flowtable();
+	run_probe();
+}
+
+function kick() {
+	// interface event: re-read now, probe soon
+	read_ifaces();
+	reconcile_rules();
+	recompute(false);
+	apply_nft(false);
+	uloop.timer(1500, () => run_probe());
+	return { ok: true };
+}
+
+function status() {
+	let out = [];
+	let tot_rx = 0, tot_tx = 0;
+	for (let l in links) {
+		let healthy = l.h4.state == 'up' || l.h6.state == 'up';
+		let active = l.main ? (l.w4 > 0 || l.w6 > 0 || !G.enabled) : (G.enabled && (l.w4 > 0 || l.w6 > 0));
+		tot_rx += l.rx_bps; tot_tx += l.tx_bps;
+		push(out, {
+			name: l.name, label: l.label, main: l.main, index: l.index,
+			mark: l.main ? null : hex8(l.mark), table: l.main ? 'main' : l.table,
+			iface4: l.iface4, iface6: l.iface6, device: l.dev,
+			up: !!(l.up4 || l.up6), up4: !!l.up4, up6: !!l.up6,
+			addr4: l.addr4, addr6: l.addr6, gw4: l.gw4, gw6: l.gw6,
+			healthy, active,
+			state: !(l.up4 || l.up6) ? 'down' : healthy ? ((l.h4.degraded || l.h6.degraded) ? 'degraded' : 'healthy') :
+				((l.h4.state == 'unknown' || l.h6.state == 'unknown') ? 'checking' : 'no-internet'),
+			health4: { state: l.h4.state, rtt: l.h4.rtt == null ? null : int(l.h4.rtt), loss: int(l.h4.loss ?? 0), degraded: !!l.h4.degraded, factor: l.h4.factor ?? null },
+			health6: { state: l.h6.state, rtt: l.h6.rtt == null ? null : int(l.h6.rtt), loss: int(l.h6.loss ?? 0), degraded: !!l.h6.degraded, factor: l.h6.factor ?? null },
+			weight: l.w4 * 100 / BUCKETS, weight4: l.w4 * 100 / BUCKETS, weight6: l.w6 * 100 / BUCKETS,
+			capacity: l.capacity, capacity_est: int(max(l.capacity, l.peak)),
+			rx_bps: l.rx_bps, tx_bps: l.tx_bps, rx_bytes: l.rx, tx_bytes: l.tx,
+			flows: l.flows, mtu4: l.mtu4, mtu6: l.mtu6, since: l.since,
+			stats: l.main ? (l.stats_method == 'ethtool' ? `ethtool ${l.stats_device}` : 'netdev') : 'netdev'
+		});
+	}
+	return {
+		enabled: G.enabled, scope: G.scope, hosts: G.host, balance: G.balance,
+		weight_mode: G.weight_mode, interval: G.interval,
+		exclude_host: G.exclude_host, exclude_dest: G.exclude_dest,
+		exclude_domain: G.exclude_domain, bulk_domain: G.bulk_domain,
+		active: length(filter(out, (x) => !x.main && x.active)) > 0,
+		rx_bps: tot_rx, tx_bps: tot_tx, flows_total,
+		links: out, events
+	};
+}
+
+function reload() {
+	load_cfg();
+	sync_dnsmasq();
+	read_ifaces();
+	reconcile_rules();
+	recompute(true);
+	apply_nft(true);
+	uloop.timer(500, () => run_probe());
+	return { ok: true };
+}
+
+const MAC_RE = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
+
+function set_cfg(a) {
+	let c = cursor();
+	if (a.enabled != null) c.set('linkpool', 'global', 'enabled', (a.enabled === true || a.enabled == 1 || a.enabled == '1') ? '1' : '0');
+	if (a.scope != null) {
+		if (!(a.scope in [ 'lan', 'hosts' ])) return { ok: false, error: 'scope must be lan or hosts' };
+		c.set('linkpool', 'global', 'scope', a.scope);
+	}
+	if (a.balance != null) {
+		if (!(a.balance in [ 'dest', 'conn', 'host' ])) return { ok: false, error: 'balance must be dest, conn or host' };
+		c.set('linkpool', 'global', 'balance', a.balance);
+	}
+	if (a.weight_mode != null) {
+		if (!(a.weight_mode in [ 'auto', 'fixed' ])) return { ok: false, error: 'weight_mode must be auto or fixed' };
+		c.set('linkpool', 'global', 'weight_mode', a.weight_mode);
+	}
+	for (let k in [ 'hosts', 'exclude_host' ]) {
+		if (a[k] == null) continue;
+		let l = map(as_list(a[k]), (x) => lc(trim('' + x)));
+		for (let m in l) if (!match(m, MAC_RE)) return { ok: false, error: `not a MAC address: ${m}` };
+		c.set('linkpool', 'global', k == 'hosts' ? 'host' : k, uniq(l));
+	}
+	if (type(a.weights) == 'object')
+		for (let n, w in a.weights) {
+			if (!c.get('linkpool', n)) return { ok: false, error: `no link ${n}` };
+			c.set('linkpool', n, 'weight', '' + int(w));
+		}
+	c.commit('linkpool');
+	reload();
+	return { ok: true, status: status() };
+}
+
+/* ------------------------------------------------------------ start */
+
+fs.mkdir(RUN);
+uloop.init();
+bus = connect();
+if (!bus) { warn('linkpool: no ubus\n'); exit(1); }
+
+load_cfg();
+sync_dnsmasq();
+read_ifaces();
+reconcile_rules();
+apply_nft(true);
+run_probe();
+
+bus.publish('linkpool', {
+	status: { call: () => status(), args: { ubus_rpc_session: '' } },
+	reload: { call: () => reload(), args: { ubus_rpc_session: '' } },
+	kick: { call: () => kick(), args: { ubus_rpc_session: '' } },
+	set: {
+		args: { enabled: true, scope: '', hosts: [], exclude_host: [], balance: '', weight_mode: '', weights: {}, ubus_rpc_session: '' },
+		call: (req) => set_cfg(req.args ?? {})
+	}
+});
+
+let timer;
+timer = uloop.timer(1000, () => {
+	tick();
+	timer.set(G.interval * 1000);
+});
+
+let stopping = false;
+function shutdown() {
+	if (stopping) return;
+	stopping = true;
+	teardown_nft();
+	teardown_rules();
+	remove_dnsmasq();
+	uloop.end();
+}
+uloop.signal('SIGTERM', shutdown);
+uloop.signal('SIGINT', shutdown);
+
+uloop.run();

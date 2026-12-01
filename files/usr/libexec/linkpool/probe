@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# linkpool health probe: probe OUT spec...   spec = name,family,bind,target
+# bind = interface name or source address. All probes run in parallel; each
+# writes "@@ name family" and the ping output; OUT gets them all.
+out=$1; shift
+tmp="$out.d"
+rm -rf "$tmp"; mkdir -p "$tmp"
+for s in "$@"; do
+	IFS=, read -r name fam bind tgt <<EOF2
+$s
+EOF2
+	(
+		r=$(ping -"$fam" -c 3 -A -W 2 -w 4 -I "$bind" "$tgt" 2>&1)
+		printf '@@ %s %s\n%s\n' "$name" "$fam" "$r" > "$tmp/$name.$fam"
+	) &
+done
+wait
+cat "$tmp"/* > "$out.new" 2>/dev/null
+mv "$out.new" "$out"
+rm -rf "$tmp"

@@ -1,0 +1,128 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# linkpool: bind a tethering netdev (phone over USB) to a link.
+#   bind <netdev>     called from hotplug.d/net on "add"
+# The first link (auto_bind=1) whose netifd interfaces point at a netdev that
+# is gone gets the new one; if all are in use and max_links allows, a new link
+# (network ifaces <name>N / <name>N_6 in the wan zone) is created.
+. /lib/functions.sh
+
+dev=$1
+[ -n "$dev" ] && [ -d "/sys/class/net/$dev" ] || exit 0
+drv=$(basename "$(readlink "/sys/class/net/$dev/device/driver" 2>/dev/null)" 2>/dev/null)
+# LINKPOOL_BIND_DRIVER: tests only (a veth has no driver link)
+[ -n "$LINKPOOL_BIND_DRIVER" ] && drv=$LINKPOOL_BIND_DRIVER
+[ -n "$drv" ] || exit 0
+
+exec 9>/var/lock/linkpool-bind.lock
+flock 9
+
+config_load linkpool
+match=0
+check_drv() { [ "$1" = "$drv" ] && match=1; }
+config_list_foreach global driver check_drv
+[ "$match" = 1 ] || exit 0
+
+# a netdev some other network interface already uses is not ours
+used_elsewhere=0
+LINK_IFACES=" "
+collect() {
+	local i4 i6; config_get i4 "$1" iface4; config_get i6 "$1" iface6
+	LINK_IFACES="$LINK_IFACES$i4 $i6 "
+}
+config_foreach collect link
+check_net() {
+	local d; config_get d "$1" device
+	[ "$d" = "$dev" ] || return 0
+	case "$LINK_IFACES" in *" $1 "*) ;; *) used_elsewhere=1 ;; esac
+}
+config_load network
+config_foreach check_net interface
+[ "$used_elsewhere" = 1 ] && exit 0
+
+config_load linkpool
+bound="" free="" maxidx=0 nlinks=0
+pick() {
+	local auto i4 idx cur
+	config_get auto "$1" auto_bind 0
+	config_get idx "$1" index 0
+	[ "$idx" -gt "$maxidx" ] && maxidx=$idx
+	nlinks=$((nlinks + 1))
+	[ "$auto" = 1 ] || return 0
+	config_get i4 "$1" iface4
+	cur=$(uci -q get network."$i4".device)
+	if [ "$cur" = "$dev" ]; then bound=$1; return 0; fi
+	[ -z "$free" ] && { [ -z "$cur" ] || [ ! -d "/sys/class/net/$cur" ]; } && free=$1
+}
+config_foreach pick link
+ensure_up() { # netifd may leave an interface down after its device came back (DEVICE_CLAIM_FAILED)
+	local i
+	sleep 3
+	for i in "$@"; do
+		[ -n "$i" ] || continue
+		ubus call network.interface."$i" status 2>/dev/null | jsonfilter -q -e '@.up' | grep -q true && continue
+		logger -t linkpool "bind: bringing up $i on $dev"
+		ubus call network.interface."$i" up >/dev/null 2>&1
+	done
+}
+if [ -n "$bound" ]; then
+	logger -t linkpool "bind: $dev ($drv) already on link $bound"
+	config_get i4 "$bound" iface4; config_get i6 "$bound" iface6
+	ensure_up "$i4" "$i6"
+	exit 0
+fi
+
+zone_add() { # network name -> wan zone
+	local z
+	z=$(uci show firewall | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='wan'$/\1/p" | head -n1)
+	[ -n "$z" ] || return 0
+	uci -q get firewall."$z".network | grep -qw "$1" || uci add_list firewall."$z".network="$1"
+}
+
+if [ -n "$free" ]; then
+	config_get i4 "$free" iface4; config_get i6 "$free" iface6
+	[ -n "$i4" ] && uci set network."$i4".device="$dev"
+	[ -n "$i6" ] && uci set network."$i6".device="$dev"
+	logger -t linkpool "bind: $dev ($drv) -> link $free ($i4/$i6)"
+else
+	config_get maxl global max_links 3
+	[ "$nlinks" -lt "$maxl" ] || { logger -t linkpool "bind: $dev ($drv) ignored, max_links $maxl"; exit 0; }
+	n=$((maxidx + 1)); [ "$n" -le 15 ] || exit 0
+	name="tether$n"; i4=$name; i6="${name}_6"
+	uci -q batch <<EOF2
+set network.$i4=interface
+set network.$i4.proto=dhcp
+set network.$i4.device=$dev
+set network.$i4.metric=$((20 + n))
+set network.$i4.peerdns=0
+set network.$i6=interface
+set network.$i6.proto=dhcpv6
+set network.$i6.device=$dev
+set network.$i6.reqprefix=no
+set network.$i6.reqaddress=try
+set network.$i6.metric=$((20 + n))
+set network.$i6.peerdns=0
+set linkpool.$name=link
+set linkpool.$name.label='Phone $n'
+set linkpool.$name.index=$n
+set linkpool.$name.iface4=$i4
+set linkpool.$name.iface6=$i6
+set linkpool.$name.capacity=100
+set linkpool.$name.weight=30
+set linkpool.$name.max_weight=80
+set linkpool.$name.mtu=auto
+set linkpool.$name.mtu_default=1400
+set linkpool.$name.auto_bind=1
+EOF2
+	zone_add "$i4"; zone_add "$i6"
+	uci commit firewall; uci commit linkpool
+	logger -t linkpool "bind: $dev ($drv) -> new link $name ($i4/$i6)"
+	newlink=1
+fi
+uci commit network
+ubus call network reload >/dev/null 2>&1
+ensure_up "$i4" "$i6"
+[ "$newlink" = 1 ] && { /etc/init.d/firewall reload >/dev/null 2>&1; ubus -t 5 call linkpool reload >/dev/null 2>&1; }
+sleep 3
+ubus -t 2 call linkpool kick >/dev/null 2>&1
+exit 0

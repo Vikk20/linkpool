@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# linkpool first-install setup (idempotent):
+#  - network interfaces for the first link (tether: dhcp, tether6: dhcpv6)
+#    if missing, in the wan firewall zone
+#  - fw4 includes: generated nft rules + flowtable fix-up script
+
+i4=$(uci -q get linkpool.tether.iface4)
+i6=$(uci -q get linkpool.tether.iface6)
+if [ -n "$i4" ] && [ -z "$(uci -q get network."$i4")" ]; then
+	uci -q batch <<EOF2
+set network.$i4=interface
+set network.$i4.proto=dhcp
+set network.$i4.device=usb0
+set network.$i4.metric=20
+EOF2
+fi
+if [ -n "$i6" ] && [ -z "$(uci -q get network."$i6")" ]; then
+	uci -q batch <<EOF2
+set network.$i6=interface
+set network.$i6.proto=dhcpv6
+set network.$i6.device=usb0
+set network.$i6.reqprefix=no
+set network.$i6.reqaddress=try
+set network.$i6.metric=20
+EOF2
+fi
+uci commit network
+
+z=$(uci show firewall | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='wan'$/\1/p" | head -n1)
+if [ -n "$z" ]; then
+	for n in $i4 $i6; do
+		uci -q get firewall."$z".network | grep -qw "$n" || uci add_list firewall."$z".network="$n"
+	done
+fi
+uci -q batch <<EOF2
+set firewall.linkpool=include
+set firewall.linkpool.type=script
+set firewall.linkpool.path=/usr/libexec/linkpool/fw4-include.sh
+set firewall.linkpool.fw4_compatible=1
+set firewall.linkpool_nft=include
+set firewall.linkpool_nft.type=nftables
+set firewall.linkpool_nft.path=/var/run/linkpool/fw4.nft
+set firewall.linkpool_nft.position=table-post
+EOF2
+uci commit firewall
+exit 0

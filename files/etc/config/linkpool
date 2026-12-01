@@ -1,0 +1,80 @@
+
+config global 'global'
+	# master switch: 0 stops assigning NEW connections to extra links
+	# (connections already on a link keep it until they end)
+	option enabled '1'
+	# lan = every device on lan_device; hosts = only the MACs in 'host'
+	option scope 'lan'
+	option lan_device 'br-lan'
+	# how a new connection picks a link:
+	#   dest = hash(device MAC, destination IP): same site always same link
+	#          (logins/banking/games keep one public IP), default
+	#   conn = per connection round robin (max throughput, IP may change
+	#          between connections to the same site)
+	#   host = hash(device MAC): a whole device on one link
+	option balance 'dest'
+	# auto = by capacity (configured Mbps, raised by observed peak) and
+	#        health (latency/loss); fixed = the 'weight' options as given
+	option weight_mode 'auto'
+	option interval '10'
+	# health: consecutive failed / good probe rounds to change state
+	option fail_count '3'
+	option ok_count '2'
+	# a link above these is "degraded" and gets a quarter of its share
+	option rtt_bad '400'
+	option loss_bad '20'
+	list probe4 '1.1.1.1'
+	list probe4 '8.8.8.8'
+	list probe6 '2606:4700:4700::1111'
+	list probe6 '2001:4860:4860::8888'
+	# destinations whose connections are spread per connection even in
+	# dest mode (multi-connection bulk downloads); filled by dnsmasq
+	list bulk_domain 'googleapis.com'
+	list bulk_domain 'googleusercontent.com'
+	list bulk_domain 'gvt1.com'
+	list bulk_domain 'dl.google.com'
+	list bulk_domain 'steamcontent.com'
+	# dest/host mode: a device's connections to one address beyond this many
+	# are spread per connection too (multi-connection downloads; browsers
+	# open at most 6 per host). 0 = off
+	option bulk_conns '6'
+	# always on the main WAN: devices (MAC), destinations (CIDR), domains
+	#list exclude_host 'aa:bb:cc:dd:ee:ff'
+	#list exclude_dest '203.0.113.0/24'
+	#list exclude_domain 'mybank.example'
+	# scope 'hosts': the devices that are balanced
+	# when the main WAN has no internet, the router's own DNS/NTP queries
+	# go out a healthy extra link
+	option router_failover '1'
+	# netdev drivers treated as phone tethering (hotplug binds them to links)
+	list driver 'rndis_host'
+	list driver 'cdc_ether'
+	list driver 'cdc_ncm'
+	list driver 'ipheth'
+	option max_links '3'
+
+config main 'wan'
+	option label 'WAN'
+	option iface4 'wan'
+	option iface6 'wan_6'
+	# byte counters: 'ethtool' reads the switch MIB of stats_device (right
+	# with hardware/software flow offload), 'netdev' the kernel counters
+	option stats_method 'ethtool'
+	option stats_device 'wan'
+	option capacity '100'
+	option weight '40'
+	# auto mode never gives the main WAN less than this while it is healthy
+	option min_weight '20'
+
+config link 'tether'
+	option label 'Phone'
+	option index '1'
+	option iface4 'tether'
+	option iface6 'tether6'
+	option capacity '200'
+	option weight '60'
+	option max_weight '80'
+	# 'auto' = probe path MTU at link up; or a number
+	option mtu 'auto'
+	option mtu_default '1400'
+	option auto_bind '1'

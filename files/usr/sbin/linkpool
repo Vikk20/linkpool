@@ -1,0 +1,59 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// linkpool CLI: status | json | on | off | scope lan|hosts [mac...] |
+//               balance dest|conn|host | weights auto|NAME=PCT... | reload
+'use strict';
+import { connect } from 'ubus';
+
+let bus = connect();
+let a = ARGV;
+function call(m, args) {
+	let r = bus?.call('linkpool', m, args ?? {});
+	if (r == null) { warn('linkpool: daemon not running (/etc/init.d/linkpool start)\n'); exit(1); }
+	return r;
+}
+function rate(b) {
+	return b >= 1e6 ? sprintf('%.1f Mb/s', b / 1e6) : sprintf('%d kb/s', b / 1e3);
+}
+function print_status(s) {
+	printf('linkpool %s, scope %s%s, balance %s, weights %s, %d flows tracked\n',
+		s.enabled ? 'ON' : 'OFF', s.scope,
+		s.scope == 'hosts' ? ` (${join(' ', s.hosts)})` : '', s.balance, s.weight_mode, s.flows_total);
+	for (let l in s.links) {
+		printf('%-8s %-8s %-11s v4 %3d%% v6 %3d%%  rx %-11s tx %-11s flows %-5d', l.name, l.device ?? '-', l.state,
+			l.weight4, l.weight6, rate(l.rx_bps), rate(l.tx_bps), l.flows);
+		printf(' rtt %s/%s ms', l.health4.rtt ?? '-', l.health6.rtt ?? '-');
+		if (!l.main) printf(' mtu %s/%s', l.mtu4 ?? '-', l.mtu6 ?? '-');
+		print('\n');
+		if (l.addr4 || l.addr6) printf('         %s %s\n', l.addr4 ?? '', l.addr6 ?? '');
+	}
+}
+
+function done(r) {
+	if (r?.ok === false) { warn(`linkpool: ${r.error}\n`); exit(1); }
+	print_status(r?.status ?? call('status'));
+}
+switch (a[0] ?? 'status') {
+case 'status': print_status(call('status')); break;
+case 'json': printf('%.J\n', call('status')); break;
+case 'on': done(call('set', { enabled: true })); break;
+case 'off': done(call('set', { enabled: false })); break;
+case 'scope':
+	if (a[1] == 'hosts' && length(a) > 2) done(call('set', { scope: 'hosts', hosts: slice(a, 2) }));
+	else done(call('set', { scope: a[1] }));
+	break;
+case 'balance': done(call('set', { balance: a[1] })); break;
+case 'weights':
+	if (a[1] == 'auto') done(call('set', { weight_mode: 'auto' }));
+	else {
+		let w = {};
+		for (let x in slice(a, 1)) { let m = match(x, /^([^=]+)=([0-9]+)$/); if (m) w[m[1]] = +m[2]; }
+		done(call('set', { weight_mode: 'fixed', weights: w }));
+	}
+	break;
+case 'reload': call('reload'); print_status(call('status')); break;
+default:
+	print('usage: linkpool status | json | on | off | scope lan | scope hosts MAC... |\n' +
+	      '                balance dest|conn|host | weights auto | weights NAME=PCT... | reload\n');
+	exit(1);
+}
