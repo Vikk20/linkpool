@@ -38,11 +38,13 @@ jobs:
 
       - name: Build .apk and checksums
         run: |
-          docker run --rm -v "$PWD:/work" -w /work alpine:edge sh -c '
+          mkdir -p build dist
+          docker run --rm -e UID="$(id -u)" -e GID="$(id -g)" -v "$PWD:/work" -w /work alpine:edge sh -c '
             apk add --no-cache -q fakeroot &&
-            ./build-apk.sh
+            ./build-apk.sh &&
+            (cd dist && sha256sum linkpool-*.apk > SHA256SUMS) &&
+            chown -R "$UID:$GID" build dist
           '
-          (cd dist && sha256sum linkpool-*.apk > SHA256SUMS)
           ls -lh dist/
 
       - name: Publish GitHub Release
