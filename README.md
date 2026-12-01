@@ -73,8 +73,9 @@ IPv4 and IPv6.
   `ip rule` 5099 (`suppress_prefixlength 0`, so LAN/local and other
   specific routes still win), 5100 (`fwmark N<<24/0x0f000000 lookup
   199+N`), 5101/5102 (`router_failover` for DNS/NTP, preserving specific
-  LAN/VPN routes in `main`), 5103 (`from <link address>`). Rules are
-  removed when the link goes down.
+  LAN/VPN routes in `main`), 5103 (`from <link address> oif <dev>` when
+  two links share an IP), 5104 (`from <link address>`). Rules are removed
+  when the link goes down.
 - **NAT / MTU.** IPv4 and IPv6 are masqueraded out each extra link (a phone
   hands out one IPv6 /64 and no prefix delegation). TCP MSS is clamped
   both ways immediately at link up using `mtu_default` (1400), then
@@ -119,7 +120,7 @@ Prebuilt: download `linkpool-<version>.apk` from the
 [releases](https://github.com/Vikk20/linkpool/releases), then on the router
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.2.4-r1.apk
+apk add --allow-untrusted ./linkpool-1.2.5-r1.apk
 ```
 
 It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no

@@ -854,9 +854,10 @@ function update_busy(fam, prim, cand) {
 	let loaded = link_loaded(links[prim]);
 	let dn = dir_busy_step(reset ? null : prev.dn, links[prim], sum_rx, loaded, false);
 	let up = dir_busy_step(reset ? null : prev.up, links[prim], sum_tx, loaded, true);
+	let can = length(cand) > 1;
 	return {
 		primary: prim, dn, up,
-		busy: dn.busy || up.busy, busy_dn: dn.busy, busy_up: up.busy,
+		busy: can && (dn.busy || up.busy), busy_dn: can && dn.busy, busy_up: can && up.busy,
 		util: max(dn.util, up.util), util_dn: dn.util, util_up: up.util
 	};
 }
@@ -1113,12 +1114,30 @@ function lan_src(s, own) {
 	return !own[s] && !!match(s, /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/);
 }
 
+function parse_v6_pfx(p) {
+	let sp = split(p, '/');
+	if (length(sp) != 2) return null;
+	let bits = clamp(int(sp[1]), 0, 128);
+	return { words: map(expand6(sp[0]), (g) => hex(g)), bits };
+}
+
+function v6_match_pfx(words, pfx) {
+	let full = int(pfx.bits / 16), rem = pfx.bits % 16;
+	for (let i = 0; i < full; i++)
+		if (words[i] != pfx.words[i]) return false;
+	if (!rem) return true;
+	let mask = (0xffff << (16 - rem)) & 0xffff;
+	return (words[full] & mask) == (pfx.words[full] & mask);
+}
+
 function lan_v6_src(s, own, lan6s) {
 	if (own[s]) return false;
 	if (match(s, /^f[cd]/i)) return true;
 	if (!length(lan6s)) return false;
-	let p64 = join(':', slice(expand6(s), 0, 4)) + '::/64';
-	return p64 in lan6s;
+	let words = map(expand6(s), (g) => hex(g));
+	for (let p in lan6s)
+		if (v6_match_pfx(words, p)) return true;
+	return false;
 }
 
 // One pass over the conntrack table every FLOW_SCAN_S: flows per link, and
@@ -1129,10 +1148,7 @@ function scan_flows() {
 	if (now - flows_at < FLOW_SCAN_S) return;
 	flows_at = now;
 	let own = router_addrs();
-	let lan6s = map(filter(lan_prefixes, (p) => index(p, '/64') >= 0), (p) => {
-		let a = split(p, '/')[0];
-		return join(':', slice(expand6(a), 0, 4)) + '::/64';
-	});
+	let lan6s = filter(map(lan_prefixes, parse_v6_pfx), (p) => p != null);
 	let cnt = {}, total = 0, add4 = [], add6 = [];
 	let f = fs.open('/proc/net/nf_conntrack', 'r');
 	if (!f) return;
@@ -1362,7 +1378,8 @@ function set_cfg(a) {
 if (getenv('LINKPOOL_TEST'))
 	exit(include(getenv('LINKPOOL_TEST'), {
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
-		learn_capacity, expand6, byte_delta, parse_probe, parse_ethtool_bytes, nft_objects, render,
+		learn_capacity, expand6, parse_v6_pfx, lan_v6_src, byte_delta,
+		parse_probe, parse_ethtool_bytes, nft_objects, render,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
 

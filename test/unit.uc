@@ -145,6 +145,17 @@ l_cap.cap_dn = 235; l_cap.rx_avg = 0; l_cap.tx_avg = 0; l_cap.h4.rtt = 40;
 learn_capacity();
 ok(l_cap.cap_dn < 235, 'idle link drifts down toward configured capacity');
 
+// 8. lan_v6_src matches non-/64 prefixes (/60, /56) and excludes other subnets
+let pfxs60 = [ parse_v6_pfx('2403:d4c0:bbbb:5e00::/60') ];
+ok(lan_v6_src('2403:d4c0:bbbb:5e0f::1234', {}, pfxs60), 'lan_v6_src matches /60 subnet');
+ok(!lan_v6_src('2403:d4c0:bbbb:5e10::1234', {}, pfxs60), 'lan_v6_src rejects outside /60');
+
+// 9. update_busy suppresses busy/overflowing when only 1 candidate link is up
+l_wan.rx_mbps = 98; l_wan.rx_avg = 98;
+set_state(g_base, [ l_wan ], { '4': null, '6': null });
+let p_single = update_busy('4', 0, [ 0 ]);
+ok(!p_single.busy && !p_single.busy_dn, 'single link does not report busy overflowing');
+
 if (failures) { warn(`${failures} test(s) failed\n`); return failures; }
 print('ALL UNIT TESTS PASSED\n');
 return 0;

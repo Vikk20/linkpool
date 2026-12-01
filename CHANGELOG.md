@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.5] - 2026-12-02
+
+### Fixed
+- `lan_v6_src()` in `scan_flows()` now matches arbitrary IPv6 prefix lengths (e.g. `/60`, `/56`), not only `/64`.
+- Suppress `busy` / `overflowing` state and log noise when no secondary link is healthy (`length(cand) <= 1`).
+- Updated `README.md` routing rule priorities (`5103` same-IP `oif`, `5104` `from <addr>`).
+
 ## [1.2.4] - 2026-12-02
 
 ### Fixed
