@@ -104,7 +104,8 @@ function load_cfg() {
 		overflow_at: clamp(num(g.overflow_at, 80), 30, 100),
 		weight_mode: g.weight_mode == 'fixed' ? 'fixed' : 'auto',
 		interval: max(5, num(g.interval, 10)),
-		fail_count: max(1, num(g.fail_count, 3)),
+		fail_count: max(1, num(g.fail_count, 4)),
+		alive_kbps: max(0, num(g.alive_kbps, 1000)),
 		ok_count: max(1, num(g.ok_count, 2)),
 		rtt_bad: num(g.rtt_bad, 400),
 		rtt_load: num(g.rtt_load, 80),
@@ -840,7 +841,11 @@ function parse_probe(out) {
 
 function health_update(res) {
 	let changed = false;
-	for (let l in links)
+	for (let l in links) {
+		// passive signal: a link receiving real traffic (alive_kbps) is not
+		// "without internet", whatever ICMP says (rate limits, loss under
+		// load): its failed probes are not counted
+		let alive = G.alive_kbps > 0 && l.rx_bps > G.alive_kbps * 1000 && l.tx_bps > 0;
 		for (let fi = 0; fi < 2; fi++) {
 			let fam = FAMS[fi];
 			let h = l['h' + fam];
@@ -849,6 +854,10 @@ function health_update(res) {
 			if (!r) continue;
 			let ok = r.recv > 0;
 			let loss = 100 * (r.sent - r.recv) / r.sent;
+			if (alive && h.state == 'up') {
+				if (!ok) { ok = true; loss = 0; }
+				else if (loss > 0) loss = 0;
+			}
 			h.loss = h.last == null ? loss : h.loss * 0.6 + loss * 0.4;
 			if (r.rtt != null) {
 				h.rtt = h.rtt == null ? r.rtt : h.rtt * 0.6 + r.rtt * 0.4;
@@ -874,9 +883,12 @@ function health_update(res) {
 			h.degraded = h.state == 'up' && h.factor_s < 0.9;
 			if (before != h.state) {
 				changed = true;
+				// a fresh state starts from this round, not from the history
+				if (h.state == 'up') { h.loss = loss; h.factor_s = h.factor; h.degraded = h.factor < 0.9; }
 				log(`${l.name} IPv${fam}: ${before} -> ${h.state}` + (h.rtt != null ? sprintf(' (rtt %.0f ms, loss %.0f%%)', h.rtt, h.loss) : ''));
 			}
 		}
+	}
 	return changed;
 }
 

@@ -69,8 +69,12 @@ IPv4 and IPv6.
   keeps offloading.
 - **Health.** Every `interval` s, 3 pings per link and family through the
   link (rotating targets; a second target when the first gives nothing).
-  `fail_count` bad rounds = down (no new connections, IPv4 and IPv6
-  separately); `ok_count` good rounds = up.
+  `fail_count` (4) bad rounds in a row = down (no new connections, IPv4
+  and IPv6 separately); `ok_count` good rounds = up. A link that is
+  receiving real traffic (`alive_kbps`, 1 Mbit/s) is never failed by its
+  pings (ICMP rate limits or loss under load): its failed rounds don't
+  count. A broken family on a busy link is then only detected once its
+  traffic stops.
 - **WAN failure.** With the main WAN down or without internet, every new
   connection goes to the healthy links, and the router's own DNS/NTP
   queries (`router_failover`, IPv4 and IPv6) are routed out a healthy link.
@@ -100,7 +104,7 @@ Prebuilt: download `linkpool-<version>.apk` from the
 [releases](https://github.com/Vikk20/linkpool/releases), then on the router
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.1.0-r1.apk
+apk add --allow-untrusted ./linkpool-1.1.1-r1.apk
 ```
 
 It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no
@@ -137,7 +141,8 @@ hand-installed copy survives `sysupgrade`.
 | rtt_load | 80 | ms over the idle baseline that marks a busy link at capacity |
 | weight_mode | auto | `auto` or `fixed` |
 | interval | 10 | seconds between health rounds |
-| fail_count / ok_count | 3 / 2 | rounds to go down / up |
+| fail_count / ok_count | 4 / 2 | rounds to go down / up |
+| alive_kbps | 1000 | receive rate that counts as alive regardless of pings (0 = off) |
 | rtt_bad / loss_bad | 400 / 20 | ms / % where a link's share starts to shrink |
 | probe4 / probe6 | 1.1.1.1 8.8.8.8 / 2606:4700:4700::1111 2001:4860:4860::8888 | ping targets (lists) |
 | bulk_domain | googleapis.com … | spread from the first connection (needs `dnsmasq-full`; otherwise ignored, with a warning in `status`) |

@@ -31,8 +31,11 @@ config global 'global'
 	option hold_time '180'
 	option interval '10'
 	# health: consecutive failed / good probe rounds to change state
-	option fail_count '3'
+	option fail_count '4'
 	option ok_count '2'
+	# a link receiving more than this (kbit/s) is alive whatever its pings
+	# say (ICMP rate limits, loss under load); 0 = pings only
+	option alive_kbps '1000'
 	# a link above these is "degraded" and gets a quarter of its share
 	option rtt_bad '400'
 	# latency over the idle baseline that marks a busy link as at capacity
