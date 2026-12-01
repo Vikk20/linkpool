@@ -44,4 +44,5 @@ jobs:
         with:
           name: linkpool-apk
           path: dist/linkpool-*.apk
+          retention-days: 14
           if-no-files-found: error
