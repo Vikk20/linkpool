@@ -53,10 +53,13 @@ IPv4 and IPv6.
   the configured value.
 - **Weights.** `weight_mode auto`: learned capacity × a smoothed health
   factor (1, down to 0.25 when latency passes `rtt_bad` or loss
-  `loss_bad`); the main WAN keeps at least `min_weight` %, an extra link
-  at most `max_weight` %. Weights move only by `min_step` (15) points and
-  at most every `hold_time` (180) s; a link going up or down, or the
-  primary becoming busy, applies at once. `fixed`: the `weight` options.
+  `loss_bad`); in `auto` overflow mode while the primary is saturated,
+  weights shift immediately to **available headroom** (`cap - rate`,
+  clamped by `min_weight` 10 % on WAN and `max_weight` 90 % on extra
+  links) so new overflow connections fill spare tether bandwidth instead
+  of piling onto a full WAN. Elsewhere, weights move only by `min_step`
+  (15) points and at most every `hold_time` (180) s; link up/down or
+  saturation transitions apply at once. `fixed`: the `weight` options.
 - **Marks.** A `prerouting` chain (priority mangle + 1, after pbr) sees
   each new connection from the LAN bridge once and picks a link (20-bucket
   nftables vmaps, interleaved). Link *N* sets conntrack mark bit `N << 24`
@@ -114,7 +117,7 @@ Prebuilt: download `linkpool-<version>.apk` from the
 [releases](https://github.com/Vikk20/linkpool/releases), then on the router
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.2.1-r1.apk
+apk add --allow-untrusted ./linkpool-1.2.2-r1.apk
 ```
 
 It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no

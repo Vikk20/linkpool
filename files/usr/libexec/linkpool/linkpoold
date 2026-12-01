@@ -746,15 +746,23 @@ function candidates(fam) {
 	return cand;
 }
 
-// weights over the candidates by capacity in one direction (or fixed)
-function weights(fam, cand, up) {
+function link_weight_base(l, fam, up, by_headroom) {
+	if (G.weight_mode == 'fixed') return max(0, l.weight);
+	let cap = up ? l.cap_up : l.cap_dn;
+	let qf = l['h' + fam].factor_s ?? 1;
+	if (!by_headroom) return cap * qf;
+	let used = up ? max(l.tx_avg ?? 0, l.tx_mbps ?? 0) : max(l.rx_avg ?? 0, l.rx_mbps ?? 0);
+	return max(cap * 0.05, cap - used) * qf;
+}
+
+// weights over the candidates by capacity or remaining headroom (or fixed)
+function weights(fam, cand, up, by_headroom) {
 	let res = map(links, () => 0);
 	if (!length(cand) || (length(cand) == 1 && cand[0] == 0)) { res[0] = BUCKETS; return res; }
 	let base = [];
 	for (let i = 0; i < length(links); i++) {
 		let l = links[i];
-		if (!(i in cand)) { base[i] = 0; continue; }
-		base[i] = G.weight_mode == 'fixed' ? max(0, l.weight) : (up ? l.cap_up : l.cap_dn) * (l['h' + fam].factor_s ?? 1);
+		base[i] = (i in cand) ? link_weight_base(l, fam, up, by_headroom) : 0;
 	}
 	let sum = 0;
 	for (let b in base) sum += b;
@@ -842,7 +850,19 @@ function recompute(force, measure_busy) {
 	for (let fi = 0; fi < 2; fi++) {
 		let fam = FAMS[fi];
 		let cand = candidates(fam);
-		let wd = weights(fam, cand, false), wu = weights(fam, cand, true);
+		let prim = primary_of(fam, cand);
+		let before = plan[fam];
+		let p = (measure_busy || !before || before.primary != prim) ? update_busy(fam, prim, cand) : before;
+		let busy_changed = !before || before.primary != prim || before.busy_dn != p.busy_dn || before.busy_up != p.busy_up;
+		if (busy_changed) {
+			changed = true;
+			if (before && G.balance == 'auto')
+				log(`IPv${fam}: primary ${links[prim].name}` + (p.busy ? `, busy (dn ${p.util_dn}% up ${p.util_up}%), overflowing` : ''), before.primary == prim);
+		}
+		plan[fam] = p;
+		let hr = G.balance == 'auto' && G.weight_mode == 'auto';
+		let wd = weights(fam, cand, false, hr && p.busy_dn);
+		let wu = weights(fam, cand, true, hr && p.busy_up);
 		// members: links usable now (healthy); a change there applies at once
 		let mem = join(',', map(links, (l) => (l['h' + fam].avail && l['h' + fam].state == 'up') ? 1 : 0)) + (G.enabled ? '' : 'off');
 		let members_changed = mem != last_members[fam], maxdiff = 0;
@@ -851,9 +871,10 @@ function recompute(force, measure_busy) {
 			let a = wd[i] - l['wd' + fam], b = wu[i] - l['wu' + fam];
 			maxdiff = max(maxdiff, a < 0 ? -a : a, b < 0 ? -b : b);
 		}
-		// hysteresis: auto weights move by >= min_step points, at most every hold_time s
+		// hysteresis: auto weights move by >= min_step points, at most every
+		// hold_time s (bypassed when link membership or saturation state changes)
 		let held = time() - (last_weights_at[fam] ?? 0) < G.hold_time;
-		let apply = !!force || members_changed || (G.weight_mode == 'fixed' && maxdiff > 0) ||
+		let apply = !!force || members_changed || busy_changed || (G.weight_mode == 'fixed' && maxdiff > 0) ||
 			(!held && maxdiff * 100 / BUCKETS >= G.min_step);
 		if (apply && maxdiff > 0) {
 			changed = true;
@@ -862,18 +883,9 @@ function recompute(force, measure_busy) {
 				links[i]['wu' + fam] = wu[i];
 			}
 			last_weights_at[fam] = time();
-			log(`IPv${fam} weights down/up: ` + join(' ', map(links, (l) => `${l.name}=${l['wd' + fam] * 100 / BUCKETS}/${l['wu' + fam] * 100 / BUCKETS}%`)), !members_changed);
+			log(`IPv${fam} weights down/up: ` + join(' ', map(links, (l) => `${l.name}=${l['wd' + fam] * 100 / BUCKETS}/${l['wu' + fam] * 100 / BUCKETS}%`)), !(members_changed || busy_changed));
 		}
 		last_members[fam] = mem;
-		let prim = primary_of(fam, cand);
-		let before = plan[fam];
-		let p = (measure_busy || !before || before.primary != prim) ? update_busy(fam, prim, cand) : before;
-		if (!before || before.primary != prim || before.busy_dn != p.busy_dn || before.busy_up != p.busy_up) {
-			changed = true;
-			if (before && G.balance == 'auto')
-				log(`IPv${fam}: primary ${links[prim].name}` + (p.busy ? `, busy (dn ${p.util_dn}% up ${p.util_up}%), overflowing` : ''), before.primary == prim);
-		}
-		plan[fam] = p;
 	}
 	if (changed) apply_nft(false);
 }

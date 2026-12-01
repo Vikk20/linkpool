@@ -115,6 +115,19 @@ set_state(g_base, [ l_wan, l_tet ], { '4': null, '6': null });
 let pf = update_busy('4', 0, [ 0, 1 ]);
 ok(pf.busy_up && !pf.busy_dn, '1 round >= 95% triggers busy_up immediately');
 
+// 6. Headroom-weighted overflow pushes new flows onto tether when WAN is saturated
+l_wan.min_weight = 10; l_wan.max_weight = 100;
+l_tet.min_weight = 0; l_tet.max_weight = 90;
+l_tet.cap_dn = 200; l_tet.cap_up = 10;
+l_wan.cap_dn = 100; l_wan.cap_up = 100;
+l_wan.rx_avg = 95; l_wan.rx_mbps = 95; l_tet.rx_avg = 0; l_tet.rx_mbps = 0;
+l_wan.tx_avg = 95; l_wan.tx_mbps = 95; l_tet.tx_avg = 0; l_tet.tx_mbps = 0;
+set_state(g_base, [ l_wan, l_tet ], { '4': null, '6': null });
+let wh_dn = weights('4', [ 0, 1 ], false, true);
+eq(wh_dn, [ 2, 18 ], 'headroom weights dn give 10%/90% (2/18 buckets) when WAN saturated');
+let wh_up = weights('4', [ 0, 1 ], true, true);
+eq(wh_up, [ 7, 13 ], 'headroom weights up give 33%/67% (7/13 buckets) when WAN saturated and tether cap_up=10');
+
 if (failures) { warn(`${failures} test(s) failed\n`); return failures; }
 print('ALL UNIT TESTS PASSED\n');
 return 0;

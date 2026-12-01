@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.2] - 2026-12-02
+
+### Improved
+- Headroom-weighted overflow in `balance auto`: while the primary is saturated (`busy_dn` or `busy_up`), overflow weights are computed from remaining capacity (`cap - rate`, bypassing `hold_time` on saturation transitions) so new flows fill spare tether bandwidth instead of piling onto a full WAN.
+- Adjusted default weight bounds (`wan.min_weight=10`, `tether.max_weight=90`).
+
 ## [1.2.1] - 2026-12-02
 
 ### Fixed

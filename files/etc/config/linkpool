@@ -89,7 +89,7 @@ config main 'wan'
 	option capacity_up '100'
 	option weight '40'
 	# auto mode never gives the main WAN less than this while it is healthy
-	option min_weight '20'
+	option min_weight '10'
 
 config link 'tether'
 	option label 'Phone'
@@ -99,7 +99,7 @@ config link 'tether'
 	option capacity '100'
 	option capacity_up '10'
 	option weight '60'
-	option max_weight '80'
+	option max_weight '90'
 	# 'auto' = probe path MTU at link up; or a number
 	option mtu 'auto'
 	option mtu_default '1400'
