@@ -154,7 +154,7 @@ function load_cfg() {
 			mtu_cfg: s.mtu ?? 'auto', mtu_default: num(s.mtu_default, 1400) });
 	});
 	const KEEP = [ 'dev', 'dev6', 'up4', 'up6', 'gw4', 'gw6', 'addr4', 'addr6', 'h4', 'h6', 'rx', 'tx', 'rx_bps', 'tx_bps',
-		'rx_mbps', 'tx_mbps', 'rx_avg', 'tx_avg', 'cap_dn', 'cap_up', 'mtu4', 'mtu6', 'mtu_key', 'wd4', 'wd6', 'wu4', 'wu6', 'flows', 'since' ];
+		'rx_mbps', 'tx_mbps', 'rx_avg', 'tx_avg', 'cap_dn', 'cap_up', 'loaded_n', 'mtu4', 'mtu6', 'mtu_key', 'wd4', 'wd6', 'wu4', 'wu6', 'flows', 'since' ];
 	for (let l in out) {
 		let o = old[l.name];
 		l.mark = l.index << 24;
@@ -171,6 +171,7 @@ function load_cfg() {
 		if (o?.capacity != l.capacity) l.cap_dn = null;
 		if (o?.capacity_up != l.capacity_up) l.cap_up = null;
 		l.cap_dn ??= l.capacity; l.cap_up ??= l.capacity_up;
+		l.loaded_n ??= 0;
 		l.flows ??= 0; l.rx_bps ??= 0; l.tx_bps ??= 0; l.rx_mbps ??= 0; l.tx_mbps ??= 0;
 	}
 	links = out;
@@ -355,6 +356,7 @@ function link_loaded(l) {
 function learn_capacity() {
 	for (let l in links) {
 		let loaded = link_loaded(l);
+		l.loaded_n = loaded ? (l.loaded_n ?? 0) + 1 : 0;
 		let ud = l.cap_dn > 0 ? l.rx_avg / l.cap_dn : 0, uu = l.cap_up > 0 ? l.tx_avg / l.cap_up : 0;
 		for (let di = 0; di < 2; di++) {
 			let k = di ? 'cap_up' : 'cap_dn', cfg = di ? l.capacity_up : l.capacity;
@@ -362,9 +364,9 @@ function learn_capacity() {
 			let util = di ? uu : ud;
 			let cap = l[k];
 			if (rate > cap) cap = min(rate, cfg * 10);
-			else if (loaded && util >= 0.25 && rate >= other_rate)
+			else if (l.loaded_n >= 2 && rate >= other_rate && rate > cfg * 0.05)
 				cap = cap * 0.7 + max(rate * 1.1, cfg * 0.05) * 0.3;
-			else if (!loaded && util < 0.3 && cap < cfg)
+			else if (!loaded && util < 0.3)
 				cap += (cfg - cap) * 0.02;
 			l[k] = cap;
 		}
@@ -1360,7 +1362,7 @@ function set_cfg(a) {
 if (getenv('LINKPOOL_TEST'))
 	exit(include(getenv('LINKPOOL_TEST'), {
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
-		expand6, byte_delta, parse_probe, parse_ethtool_bytes, nft_objects, render,
+		learn_capacity, expand6, byte_delta, parse_probe, parse_ethtool_bytes, nft_objects, render,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
 

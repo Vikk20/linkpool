@@ -129,6 +129,22 @@ eq(wh_dn, [ 2, 18 ], 'headroom weights dn give 10%/90% (2/18 buckets) when WAN s
 let wh_up = weights('4', [ 0, 1 ], true, true);
 eq(wh_up, [ 7, 13 ], 'headroom weights up give 33%/67% (7/13 buckets) when WAN saturated and tether cap_up=10');
 
+// 7. learn_capacity requires 2 congested rounds to lower (even below 25% of peak) and drifts down when idle
+let l_cap = {
+	name: 'tether', main: false, capacity: 100, capacity_up: 10,
+	cap_dn: 235, cap_up: 10, rx_avg: 40, tx_avg: 1, loaded_n: 0,
+	h4: { avail: true, state: 'up', rtt: 180, base: 40, loss: 0 },
+	h6: { avail: false, state: 'down', rtt: null, base: null, loss: 0 }
+};
+set_state(g_base, [ l_cap ], { '4': null, '6': null });
+learn_capacity();
+ok(l_cap.cap_dn == 235, '1 congested round does not lower cap_dn');
+learn_capacity();
+ok(l_cap.cap_dn < 235, '2 congested rounds lower cap_dn even at 40/235 (17%)');
+l_cap.cap_dn = 235; l_cap.rx_avg = 0; l_cap.tx_avg = 0; l_cap.h4.rtt = 40;
+learn_capacity();
+ok(l_cap.cap_dn < 235, 'idle link drifts down toward configured capacity');
+
 if (failures) { warn(`${failures} test(s) failed\n`); return failures; }
 print('ALL UNIT TESTS PASSED\n');
 return 0;

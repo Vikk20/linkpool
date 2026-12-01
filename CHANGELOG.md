@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.4] - 2026-12-02
+
+### Fixed
+- `learn_capacity()` now requires 2 consecutive congested rounds (`loaded_n >= 2`) instead of a 25% utilization floor so bloated overstated estimates still decay downward under real load without dropping on 1-round 5G jitter.
+- Idle capacity drift (`!loaded && util < 0.3`) now converges toward configured `capacity`/`capacity_up` from above as well as below.
+- Dual-phone identical IPv4/IPv6 probing (`PRIO_SRC_OIF 5103`) and full descendant tree cleanup (`kill_tree`) on probe timeout (included from `1.2.3`).
+
 ## [1.2.3] - 2026-12-02
 
 ### Fixed
