@@ -156,6 +156,29 @@ set_state(g_base, [ l_wan ], { '4': null, '6': null });
 let p_single = update_busy('4', 0, [ 0 ]);
 ok(!p_single.busy && !p_single.busy_dn, 'single link does not report busy overflowing');
 
+// 10. lan_src: only the LAN's own IPv4 subnets once known (not VPN / other private)
+eq(ip4_int('192.168.1.10'), 3232235786, 'ip4_int');
+eq(ip4_int('1.2.3'), null, 'ip4_int rejects malformed');
+set_lan4([ [ ip4_int('192.168.1.0'), 0xffffff00 ] ]);
+ok(lan_src('192.168.1.50', {}), 'lan_src inside LAN /24');
+ok(!lan_src('10.8.0.2', {}), 'lan_src rejects VPN / other private range');
+ok(!lan_src('192.168.1.1', { '192.168.1.1': true }), 'lan_src rejects router own address');
+set_lan4([]);
+ok(lan_src('10.8.0.2', {}), 'lan_src falls back to RFC 1918 when LAN unknown');
+eq(expand6('2001:0db8::00ff:0'), [ '2001', 'db8', '0', '0', '0', '0', 'ff', '0' ], 'expand6 canonical without regex');
+
+// 11. flows helper output (awk) -> per-link counts from LAN subnet sources only
+let fo = getenv('LINKPOOL_FLOWS_OUT');
+if (fo) {
+	let lw = { name: 'wan', main: true, index: 0, flows: 0 }, lt = { name: 'tether', index: 1, flows: 0 };
+	set_state({ learn_upload: false }, [ lw, lt ], { '4': null, '6': null });
+	set_lan4([ [ ip4_int('192.168.1.0'), 0xffffff00 ] ]);
+	flows_apply(require('fs').readfile(fo), 1000);
+	eq(lw.flows, 2, 'flows: two public LAN flows unmarked (WAN), VPN source excluded');
+	eq(lt.flows, 1, 'flows: one flow marked for link 1');
+	set_lan4([]);
+}
+
 if (failures) { warn(`${failures} test(s) failed\n`); return failures; }
 print('ALL UNIT TESTS PASSED\n');
 return 0;

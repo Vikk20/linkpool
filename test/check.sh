@@ -10,6 +10,7 @@ files/etc/hotplug.d/net/35-linkpool
 files/usr/libexec/linkpool/bind
 files/usr/libexec/linkpool/probe
 files/usr/libexec/linkpool/pmtu
+files/usr/libexec/linkpool/flows
 files/usr/libexec/linkpool/fw4-include.sh
 build-apk.sh
 test/fake-phone.sh
@@ -41,7 +42,11 @@ if command -v ucode >/dev/null 2>&1; then
 	echo "==> ucode compile"
 	ucode -L "$STUBS" -c -o /tmp/linkpoold.uc.out files/usr/libexec/linkpool/linkpoold
 	ucode -L "$STUBS" -c -o /tmp/linkpool.uc.out files/usr/sbin/linkpool
-	rm -f /tmp/linkpoold.uc.out /tmp/linkpool.uc.out
+	rm -f /tmp/linkpoold.uc.out /tmp/linkpool.uc.out /tmp/lp_flows.out
+
+	echo "==> flows helper"
+	sh files/usr/libexec/linkpool/flows /tmp/lp_flows.out 40000 test/conntrack.sample
+	export LINKPOOL_FLOWS_OUT=/tmp/lp_flows.out
 
 	echo "==> unit tests"
 	LINKPOOL_TEST="$(pwd)/test/unit.uc" ucode -L "$STUBS" files/usr/libexec/linkpool/linkpoold

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.6] - 2026-12-02
+
+### Fixed
+- Conntrack scan no longer blocks the daemon: a new `flows` helper (awk) summarises `/proc/net/nf_conntrack` in a background process. The old ucode regex parse cost ~0.45 ms per line on the router (a full 40k-line table froze health probes and `ubus status` for ~18 s every 15 s).
+- `expand6()` canonicalises groups without a per-group regex (~7x faster); LAN source checks are cached per address per scan.
+- Flow counts and upload learning count only sources inside the LAN's own IPv4 subnets (router VPN / other private ranges excluded); RFC 1918 fallback when LAN is unknown.
+
 ## [1.2.5] - 2026-12-02
 
 ### Fixed

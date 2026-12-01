@@ -28,7 +28,7 @@ IPv4 and IPv6.
     by **download** capacity (`wd`), or by **upload** capacity (`wu`) for
     upload-saturated traffic and learned upload destinations
     (`learn_upload`: >1.5 MB sent and 3× more sent than received marks its
-    /24 or /64 for an hour via `nf_conntrack_acct=1`, scanned every 15 s);
+    /24 or /64 for an hour via `nf_conntrack_acct=1`, scanned every 15 s off the event loop);
   - *overflow*: new destinations spread too (hash of device + destination
     network, so a site keeps one link) in the saturated direction's
     weights. Overflow clears only once aggregate demand across all active
@@ -120,7 +120,7 @@ Prebuilt: download `linkpool-<version>.apk` from the
 [releases](https://github.com/Vikk20/linkpool/releases), then on the router
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.2.5-r1.apk
+apk add --allow-untrusted ./linkpool-1.2.6-r1.apk
 ```
 
 It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no
@@ -231,7 +231,7 @@ ACL group `linkpool` (`/usr/share/rpcd/acl.d/linkpool.json`): read =
   connections uses one link (the primary in `auto` mode). Use `conn` for
   maximum throughput at the cost of session stability.
 - Upload-heavy destinations are recognised after the fact (from finished
-  or running flows via `nf_conntrack_acct=1`, scanned every 15 s). In
+  or running flows via `nf_conntrack_acct=1`, scanned every 15 s off the event loop). In
   `auto` mode, if only upload is saturated (`busy_up`), new and bulk
   uploads already overflow by upload capacity immediately; when both
   directions are saturated, the first ~1.5 MB of a new upload starts on

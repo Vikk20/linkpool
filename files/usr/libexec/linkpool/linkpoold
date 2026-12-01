@@ -46,9 +46,10 @@ let links = [];          // [0] = main WAN, then extra links
 let bus;
 let applied_rules = { '4': null, '6': null };
 let lan_prefixes = [];
+let lan4_nets = [];       // LAN IPv4 subnets [ net, mask ] (flow counting)
 let probing = false, probe_proc = null, probe_wd = null, pmtu_busy = {};
 let last_tick = 0;
-let flows_total = 0, flows_at = 0;
+let flows_total = 0, flows_at = 0, flows_proc = null;
 let events = [];         // recent state changes (for status)
 let dnsmasq_sig = null, dnsmasq_nftset = null;
 let last_members = {}, last_weights_at = {};
@@ -195,6 +196,18 @@ function load_cfg() {
 
 /* ------------------------------------------------------------ reading */
 
+function ip4_int(a) {
+	let p = split('' + a, '.');
+	if (length(p) != 4) return null;
+	let n = 0;
+	for (let x in p) {
+		let v = int(x);
+		if (!match(x, /^[0-9]{1,3}$/) || v > 255) return null;
+		n = n * 256 + v;
+	}
+	return n;
+}
+
 function find_iface(dump, name) {
 	if (!name) return null;
 	for (let i in dump) if (i.interface == name) return i;
@@ -230,6 +243,14 @@ function read_ifaces() {
 		for (let a in (i['ipv6-prefix'] ?? []))
 			push(pfx, `${a.address}/${a.mask}`);
 	lan_prefixes = sort(uniq(pfx));
+	let n4 = [];
+	for (let a in (lan?.['ipv4-address'] ?? [])) {
+		let ip = ip4_int(a.address), m = clamp(int(a.mask ?? 32), 0, 32);
+		if (ip == null) continue;
+		let mk = m ? (0xffffffff << (32 - m)) & 0xffffffff : 0;
+		push(n4, [ ip & mk, mk ]);
+	}
+	lan4_nets = n4;
 
 	for (let l in links) {
 		let i4 = find_iface(dump, l.iface4), i6 = find_iface(dump, l.iface6);
@@ -1094,11 +1115,8 @@ function expand6(a) {
 	let h2 = length(halves) > 1 && length(halves[1]) ? split(halves[1], ':') : [];
 	let fill = [];
 	for (let i = length(h1) + length(h2); i < 8; i++) push(fill, '0');
-	return map([ ...h1, ...fill, ...h2 ], (g) => lc(replace(g, /^0+([0-9a-f])/i, '$1')));
-}
-
-function private_dst(d) {
-	return !!match(d, /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|22[4-9]\.|2[3-5][0-9]\.|f[cdef]|::1$)/i);
+	// canonical group text without a regex per group (hot path: conntrack scan)
+	return map([ ...h1, ...fill, ...h2 ], (g) => sprintf('%x', hex(g) || 0));
 }
 
 function router_addrs() {
@@ -1110,15 +1128,24 @@ function router_addrs() {
 	return m;
 }
 
+// a LAN client: inside the LAN's own IPv4 subnets (not the router's VPN /
+// tether addresses or other private ranges); RFC 1918 when LAN is unknown
 function lan_src(s, own) {
-	return !own[s] && !!match(s, /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/);
+	if (own[s]) return false;
+	if (!length(lan4_nets))
+		return !!match(s, /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/);
+	let ip = ip4_int(s);
+	if (ip == null) return false;
+	for (let n in lan4_nets)
+		if ((ip & n[1]) == n[0]) return true;
+	return false;
 }
 
 function parse_v6_pfx(p) {
 	let sp = split(p, '/');
 	if (length(sp) != 2) return null;
 	let bits = clamp(int(sp[1]), 0, 128);
-	return { words: map(expand6(sp[0]), (g) => hex(g)), bits };
+	return { words: map(expand6(sp[0]), (g) => hex(g) || 0), bits };
 }
 
 function v6_match_pfx(words, pfx) {
@@ -1134,47 +1161,35 @@ function lan_v6_src(s, own, lan6s) {
 	if (own[s]) return false;
 	if (match(s, /^f[cd]/i)) return true;
 	if (!length(lan6s)) return false;
-	let words = map(expand6(s), (g) => hex(g));
+	let words = map(expand6(s), (g) => hex(g) || 0);
 	for (let p in lan6s)
 		if (v6_match_pfx(words, p)) return true;
 	return false;
 }
 
-// One pass over the conntrack table every FLOW_SCAN_S: flows per link, and
-// destinations of LAN flows that mostly upload (>1.5 MB, 3x more sent than
-// received): their bulk connections are spread by upload capacity for an hour
-function scan_flows() {
-	let now = time();
-	if (now - flows_at < FLOW_SCAN_S) return;
-	flows_at = now;
+// summary from the `flows` helper -> per-link flow counts, learned uploads
+function flows_apply(txt, now) {
 	let own = router_addrs();
 	let lan6s = filter(map(lan_prefixes, parse_v6_pfx), (p) => p != null);
+	let is_lan = {};         // source address -> LAN client? (few distinct per scan)
+	let lan = (a) => (is_lan[a] ??= (index(a, ':') >= 0 ? lan_v6_src(a, own, lan6s) : lan_src(a, own)));
 	let cnt = {}, total = 0, add4 = [], add6 = [];
-	let f = fs.open('/proc/net/nf_conntrack', 'r');
-	if (!f) return;
-	let line;
-	while (total < FLOW_SCAN_MAX && (line = f.read('line')) != null && length(line)) {
-		total++;
-		let m = match(line, /mark=([0-9]+)/);
-		let idx = m ? ((+m[1] & MASK) >> 24) : 0;
-		let s = match(line, / src=([^ ]+) dst=([^ ]+) /);
-		if (!s || private_dst(s[2])) continue;
-		let is6 = index(s[1], ':') >= 0;
-		if (is6 ? !lan_v6_src(s[1], own, lan6s) : !lan_src(s[1], own)) continue;
-		cnt[idx] = (cnt[idx] ?? 0) + 1;
-		if (!G.learn_upload) continue;
-		let b = match(line, /bytes=([0-9]+) .*bytes=([0-9]+)/);
-		if (!b || +b[1] < 1500000 || +b[1] < 3 * +b[2]) continue;
-		let d = s[2], pfx;
-		if (index(d, ':') >= 0) pfx = join(':', slice(expand6(d), 0, 4)) + '::/64';
-		else pfx = replace(d, /\.[0-9]+$/, '.0') + '/24';
-		if ((learned_up[pfx] ?? 0) > now) continue;
-		learned_up[pfx] = now + 3600;
-		push(index(pfx, ':') >= 0 ? add6 : add4, pfx);
+	for (let ln in split(txt, '\n')) {
+		let t = split(ln, ' ');
+		if (t[0] == 'T') total = int(t[1]);
+		else if (t[0] == 'C' && length(t) == 4) {
+			if (lan(t[1])) cnt[t[2]] = (cnt[t[2]] ?? 0) + int(t[3]);
+		} else if (t[0] == 'U' && length(t) == 3 && G.learn_upload && lan(t[1])) {
+			let d = t[2], pfx;
+			if (index(d, ':') >= 0) pfx = join(':', slice(expand6(d), 0, 4)) + '::/64';
+			else pfx = replace(d, /\.[0-9]+$/, '.0') + '/24';
+			if ((learned_up[pfx] ?? 0) > now) continue;
+			learned_up[pfx] = now + 3600;
+			push(index(pfx, ':') >= 0 ? add6 : add4, pfx);
+		}
 	}
-	f.close();
 	flows_total = total;
-	for (let l in links) l.flows = cnt[l.index] ?? 0;
+	for (let l in links) l.flows = cnt['' + l.index] ?? 0;
 	for (let k in keys(learned_up)) if (learned_up[k] <= now) delete learned_up[k];
 	let nft_cmd = '';
 	for (let ai = 0; ai < 2; ai++) {
@@ -1184,6 +1199,30 @@ function scan_flows() {
 		for (let p in list) log(`learned upload destination ${p}`, true);
 	}
 	if (length(nft_cmd)) nft_run(nft_cmd);
+	return { cnt, add4, add6 };
+}
+
+// Every FLOW_SCAN_S the conntrack table is summarised by the `flows` helper
+// (awk, off the event loop): flows per link, and destinations of LAN flows
+// that mostly upload (>1.5 MB, 3x more sent than received), whose bulk
+// connections are spread by upload capacity for an hour
+function scan_flows() {
+	let now = time();
+	if (flows_proc) {
+		// a stuck helper never blocks later scans
+		if (now - flows_at < 120) return;
+		let pid = flows_proc.pid?.();
+		if (pid) system(`kill -9 ${pid} 2>/dev/null`);
+		flows_proc.delete?.();
+		flows_proc = null;
+	}
+	if (now - flows_at < FLOW_SCAN_S) return;
+	flows_at = now;
+	let out = RUN + '/flows.out';
+	flows_proc = uloop.process(LIBEXEC + '/flows', [ out, '' + FLOW_SCAN_MAX ], {}, () => {
+		flows_proc = null;
+		flows_apply(fs.readfile(out) ?? '', time());
+	});
 }
 
 /* ------------------------------------------------------------ dnsmasq */
@@ -1378,7 +1417,8 @@ function set_cfg(a) {
 if (getenv('LINKPOOL_TEST'))
 	exit(include(getenv('LINKPOOL_TEST'), {
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
-		learn_capacity, expand6, parse_v6_pfx, lan_v6_src, byte_delta,
+		learn_capacity, expand6, parse_v6_pfx, lan_v6_src, lan_src, ip4_int, flows_apply, byte_delta,
+		set_lan4: (n) => { lan4_nets = n; },
 		parse_probe, parse_ethtool_bytes, nft_objects, render,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
