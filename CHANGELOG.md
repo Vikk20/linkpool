@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.8] - 2026-12-02
+
+### Fixed
+- Full nft rebuild failed forever with `destroy chain inet fw4 lp_spillup4: Resource busy` while the primary was busy downloading: since 1.2.0 `lp_first` jumps to `lp_spillup`, but objects were destroyed in an order that deleted `lp_spillup` first. Each retry failed the same way, so weights stopped updating (seen live after a phone reconnect: nft kept 15% while status showed 55%). Chains are now ordered so a chain always follows those it jumps to; a unit test checks it.
+
 ## [1.2.7] - 2026-12-02
 
 ### Fixed

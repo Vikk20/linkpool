@@ -203,6 +203,25 @@ ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
 	ok(wh2[1] * 100 / BUCKETS >= 80, `healthy tether with headroom takes the overflow (got ${wh2[1] * 100 / BUCKETS}%)`);
 }
 
+// 14. object order: a chain comes after every chain it jumps to, so
+// destroy_all() (reverse order) never deletes a chain still referenced
+{
+	let lw = { name: 'wan', main: true, index: 0, wd4: 15, wd6: 15, wu4: 20, wu6: 20, mtu4: null, mtu6: null };
+	let lt = { name: 'tether', main: false, index: 1, mark: 1 << 24, dev: 'usb0', wd4: 5, wd6: 5, wu4: 0, wu6: 0, mtu4: 1372, mtu6: 1500 };
+	let pl = { primary: 0, busy: true, busy_dn: true, busy_up: false };
+	set_state({ balance: 'auto', learn_upload: true, spill_idle: true, enabled: true, scope: 'lan', lan_device: 'br-lan',
+		bulk_conns: 4, host: [], exclude_host: [], exclude_dest: [] }, [ lw, lt ], { '4': pl, '6': pl });
+	let objs = nft_objects(), pos = {};
+	for (let i = 0; i < length(objs); i++) pos[objs[i].name] = i;
+	let bad = [];
+	for (let i = 0; i < length(objs); i++) {
+		if (objs[i].kind != 'chain') continue;
+		for (let m in (match(objs[i].rules, /(goto|jump) (lp_[a-z0-9]+)/g) ?? []))
+			if (pos[m[2]] != null && pos[m[2]] > i) push(bad, `${objs[i].name}->${m[2]}`);
+	}
+	eq(bad, [], 'every chain is listed after the chains it jumps to');
+}
+
 if (failures) { warn(`${failures} test(s) failed\n`); die(`${failures} unit test(s) failed`); }
 print('ALL UNIT TESTS PASSED\n');
 return 0;
