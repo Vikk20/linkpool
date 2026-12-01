@@ -13,6 +13,7 @@ set network.$i4=interface
 set network.$i4.proto=dhcp
 set network.$i4.device=usb0
 set network.$i4.metric=20
+set network.$i4.peerdns=0
 EOF2
 fi
 if [ -n "$i6" ] && [ -z "$(uci -q get network."$i6")" ]; then
@@ -23,6 +24,7 @@ set network.$i6.device=usb0
 set network.$i6.reqprefix=no
 set network.$i6.reqaddress=try
 set network.$i6.metric=20
+set network.$i6.peerdns=0
 EOF2
 fi
 uci commit network

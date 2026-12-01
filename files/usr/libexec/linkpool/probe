@@ -1,17 +1,23 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# linkpool health probe: probe OUT spec...   spec = name,family,bind,target
-# bind = interface name or source address. All probes run in parallel; each
-# writes "@@ name family" and the ping output; OUT gets them all.
+# linkpool health probe: probe OUT spec...
+#   spec = name,family,bind,target1,target2
+# bind = interface name or source address. 3 pings to target1; only if none
+# comes back, 3 to target2 (one rate-limiting address does not fail a link).
+# All probes run in parallel; OUT gets "@@ name family" + the ping output.
 out=$1; shift
 tmp="$out.d"
 rm -rf "$tmp"; mkdir -p "$tmp"
 for s in "$@"; do
-	IFS=, read -r name fam bind tgt <<EOF2
+	IFS=, read -r name fam bind t1 t2 <<EOF2
 $s
 EOF2
 	(
-		r=$(ping -"$fam" -c 3 -A -W 2 -w 4 -I "$bind" "$tgt" 2>&1)
+		r=$(ping -"$fam" -c 3 -A -W 2 -w 4 -I "$bind" "$t1" 2>&1)
+		case "$r" in
+		*" 0 packets received"*)
+			[ -n "$t2" ] && [ "$t2" != "$t1" ] && r=$(ping -"$fam" -c 3 -A -W 2 -w 4 -I "$bind" "$t2" 2>&1) ;;
+		esac
 		printf '@@ %s %s\n%s\n' "$name" "$fam" "$r" > "$tmp/$name.$fam"
 	) &
 done

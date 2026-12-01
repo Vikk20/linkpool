@@ -1,7 +1,7 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: GPL-2.0-only
 // linkpool CLI: status | json | on | off | scope lan|hosts [mac...] |
-//               balance dest|conn|host | weights auto|NAME=PCT... | reload
+//               balance auto|dest|conn|host | weights auto|NAME=PCT... | reload
 'use strict';
 import { connect } from 'ubus';
 
@@ -16,12 +16,15 @@ function rate(b) {
 	return b >= 1e6 ? sprintf('%.1f Mb/s', b / 1e6) : sprintf('%d kb/s', b / 1e3);
 }
 function print_status(s) {
-	printf('linkpool %s, scope %s%s, balance %s, weights %s, %d flows tracked\n',
+	printf('linkpool %s, scope %s%s, balance %s%s, weights %s, %d flows tracked\n',
 		s.enabled ? 'ON' : 'OFF', s.scope,
-		s.scope == 'hosts' ? ` (${join(' ', s.hosts)})` : '', s.balance, s.weight_mode, s.flows_total);
+		s.scope == 'hosts' ? ` (${join(' ', s.hosts)})` : '', s.balance,
+		s.balance == 'auto' ? ` (primary ${s.primary}${s.busy ? ', busy' : ''}, ${s.primary_util}%)` : '',
+		s.weight_mode, s.flows_total);
+	for (let w in (s.warnings ?? [])) printf('warning: %s\n', w);
 	for (let l in s.links) {
-		printf('%-8s %-8s %-11s v4 %3d%% v6 %3d%%  rx %-11s tx %-11s flows %-5d', l.name, l.device ?? '-', l.state,
-			l.weight4, l.weight6, rate(l.rx_bps), rate(l.tx_bps), l.flows);
+		printf('%-8s %-8s %-11s %-8s dn %3d%% up %3d%%  cap %d/%d  rx %-11s tx %-11s flows %-5d', l.name, l.device ?? '-', l.state,
+			l.role ?? '', l.weight4, l.weight_up4 ?? 0, l.capacity_est ?? 0, l.capacity_up_est ?? 0, rate(l.rx_bps), rate(l.tx_bps), l.flows);
 		printf(' rtt %s/%s ms', l.health4.rtt ?? '-', l.health6.rtt ?? '-');
 		if (!l.main) printf(' mtu %s/%s', l.mtu4 ?? '-', l.mtu6 ?? '-');
 		print('\n');
@@ -54,6 +57,6 @@ case 'weights':
 case 'reload': call('reload'); print_status(call('status')); break;
 default:
 	print('usage: linkpool status | json | on | off | scope lan | scope hosts MAC... |\n' +
-	      '                balance dest|conn|host | weights auto | weights NAME=PCT... | reload\n');
+	      '                balance auto|dest|conn|host | weights auto | weights NAME=PCT... | reload\n');
 	exit(1);
 }

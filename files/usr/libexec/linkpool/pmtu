@@ -1,9 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# linkpool path MTU probe: pmtu OUT DEV ADDR4|- ADDR6|- TARGET4 TARGET6
+# linkpool path MTU probe: pmtu OUT DEV ADDR4|- ADDR6|- TARGETS4 TARGETS6
+# (targets comma-separated: the first that answers a 1280-byte ping is used,
+# so one host that drops large ICMP does not clamp the link to 1280)
 # Prints "v4 N" / "v6 N" to OUT. Uses ICMP echo sizes and the kernel's
 # learned PMTU (from ICMP frag-needed / packet-too-big) where the path sends it.
-out=$1 dev=$2 a4=$3 a6=$4 t4=$5 t6=$6
+out=$1 dev=$2 a4=$3 a6=$4 l4=$5 l6=$6
 devmtu=$(cat /sys/class/net/"$dev"/mtu 2>/dev/null) || exit 0
 : > "$out.new"
 
@@ -17,7 +19,13 @@ cached() { # fam
 }
 search() { # fam -> mtu
 	f=$1
-	try "$f" 1280 || try "$f" 1280 || return 1   # also wakes the radio
+	# first target that answers at 1280 (two tries each: wakes the radio)
+	ok=
+	for t in $(echo "$2" | tr ',' ' '); do
+		if [ "$f" = 4 ]; then t4=$t; else t6=$t; fi
+		if try "$f" 1280 || try "$f" 1280; then ok=1; break; fi
+	done
+	[ -n "$ok" ] || return 1
 	try "$f" "$devmtu"; c=$(cached "$f")
 	if [ -z "$c" ] && try "$f" "$devmtu"; then echo "$devmtu"; return 0; fi
 	if [ -n "$c" ] && [ "$c" -lt "$devmtu" ] && try "$f" "$c"; then echo "$c"; return 0; fi
@@ -30,6 +38,6 @@ search() { # fam -> mtu
 	[ -n "$c" ] && [ "$c" -lt "$lo" ] && lo=$c
 	echo "$lo"
 }
-[ "$a4" != - ] && m=$(search 4) && echo "v4 $m" >> "$out.new"
-[ "$a6" != - ] && m=$(search 6) && echo "v6 $m" >> "$out.new"
+[ "$a4" != - ] && m=$(search 4 "$l4") && echo "v4 $m" >> "$out.new"
+[ "$a6" != - ] && m=$(search 6 "$l6") && echo "v6 $m" >> "$out.new"
 mv "$out.new" "$out"

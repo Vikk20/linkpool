@@ -7,13 +7,22 @@ config global 'global'
 	option scope 'lan'
 	option lan_device 'br-lan'
 	# how a new connection picks a link:
-	#   dest = hash(device MAC, destination IP): same site always same link
-	#          (logins/banking/games keep one public IP), default
-	#   conn = per connection round robin (max throughput, IP may change
-	#          between connections to the same site)
+	#   auto = primary first + overflow (default): new connections use the
+	#          primary link (the main WAN while healthy; or 'option primary');
+	#          a device's connections to one destination network beyond
+	#          bulk_conns are spread over all links by capacity (download, or
+	#          upload for destinations seen uploading); when the primary is
+	#          busy (overflow_at % of its capacity) new destinations overflow
+	#   dest = hash(device MAC, destination /24 or /64) over all links
+	#   conn = every connection on its own (most throughput; a site may see
+	#          two public IPs)
 	#   host = hash(device MAC): a whole device on one link
-	option balance 'dest'
-	# auto = by capacity (configured Mbps, raised by observed peak) and
+	option balance 'auto'
+	option overflow_at '80'
+	# remember destinations that upload (>3 MB, mostly sent) for an hour and
+	# spread their bulk connections by upload capacity
+	option learn_upload '1'
+	# auto = by learned capacity (per direction) and
 	#        health (latency/loss); fixed = the 'weight' options as given
 	option weight_mode 'auto'
 	# auto weights change by at least min_step points, at most every
@@ -26,6 +35,9 @@ config global 'global'
 	option ok_count '2'
 	# a link above these is "degraded" and gets a quarter of its share
 	option rtt_bad '400'
+	# latency over the idle baseline that marks a busy link as at capacity
+	# (the learned capacity of its busy direction then moves down)
+	option rtt_load '80'
 	option loss_bad '20'
 	list probe4 '1.1.1.1'
 	list probe4 '8.8.8.8'
@@ -65,7 +77,9 @@ config main 'wan'
 	# with hardware/software flow offload), 'netdev' the kernel counters
 	option stats_method 'ethtool'
 	option stats_device 'wan'
+	# Mbit/s down / up: starting points, learned from traffic afterwards
 	option capacity '100'
+	option capacity_up '100'
 	option weight '40'
 	# auto mode never gives the main WAN less than this while it is healthy
 	option min_weight '20'
@@ -75,7 +89,8 @@ config link 'tether'
 	option index '1'
 	option iface4 'tether'
 	option iface6 'tether6'
-	option capacity '200'
+	option capacity '100'
+	option capacity_up '10'
 	option weight '60'
 	option max_weight '80'
 	# 'auto' = probe path MTU at link up; or a number
