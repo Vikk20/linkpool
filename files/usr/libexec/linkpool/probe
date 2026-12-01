@@ -9,18 +9,35 @@ out=$1; shift
 tmp="$out.d"
 rm -rf "$tmp"; mkdir -p "$tmp"
 adapt=""
-ping -h 2>&1 | grep -q -- '-A' && adapt="-A"
+ping -V 2>&1 | grep -qi iputils && adapt="-A"
+
+run_ping() { # fam bind target outfile
+	ping -"$1" -c 3 $adapt -W 2 -w 4 -I "$2" "$3" >"$4" 2>&1 &
+	pp=$!
+	(sleep 6; kill -9 "$pp" 2>/dev/null) &
+	ww=$!
+	wait "$pp" 2>/dev/null || true
+	kill "$ww" 2>/dev/null || true
+	wait "$ww" 2>/dev/null || true
+}
+
 for s in "$@"; do
 	IFS=, read -r name fam bind t1 t2 <<EOF2
 $s
 EOF2
 	(
-		r=$(ping -"$fam" -c 3 $adapt -W 2 -w 4 -I "$bind" "$t1" 2>&1)
+		tf="$tmp/$name.$fam.1"
+		run_ping "$fam" "$bind" "$t1" "$tf"
+		r=$(cat "$tf" 2>/dev/null || true)
 		case "$r" in
-		*" 0 packets received"*|*" 0 received"*)
-			[ -n "$t2" ] && [ "$t2" != "$t1" ] && r=$(ping -"$fam" -c 3 $adapt -W 2 -w 4 -I "$bind" "$t2" 2>&1) ;;
+		*" 0 packets received"*|*" 0 received"*|"")
+			if [ -n "$t2" ] && [ "$t2" != "$t1" ]; then
+				run_ping "$fam" "$bind" "$t2" "$tf"
+				r=$(cat "$tf" 2>/dev/null || true)
+			fi ;;
 		esac
 		printf '@@ %s %s\n%s\n' "$name" "$fam" "$r" > "$tmp/$name.$fam"
+		rm -f "$tf"
 	) &
 done
 wait

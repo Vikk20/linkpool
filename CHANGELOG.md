@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.1] - 2026-12-02
+
+### Fixed
+- Avoid BusyBox `ping -A` `SIGALRM` hang (`SigBlk: 0x2000`) by limiting `-A` to `iputils-ping`.
+- Add 6s per-ping `kill -9` watchdog in `probe` and a `probe_wd` timeout guard in `linkpoold` so a stalled ICMP probe can never freeze health checks, capacity learning, or overflow updates.
+
 ## [1.2.0] - 2026-12-02
 
 ### Added

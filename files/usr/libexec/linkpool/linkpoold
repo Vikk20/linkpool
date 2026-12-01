@@ -46,7 +46,7 @@ let links = [];          // [0] = main WAN, then extra links
 let bus;
 let applied_rules = { '4': null, '6': null };
 let lan_prefixes = [];
-let probing = false, pmtu_busy = {};
+let probing = false, probe_proc = null, probe_wd = null, pmtu_busy = {};
 let last_tick = 0;
 let flows_total = 0, flows_at = 0;
 let events = [];         // recent state changes (for status)
@@ -1011,7 +1011,20 @@ function run_probe() {
 	if (!length(specs)) { health_update({}); recompute(false, true); return; }
 	probing = true;
 	let out = RUN + '/probe.out';
-	uloop.process(LIBEXEC + '/probe', [ out, ...specs ], {}, () => {
+	probe_wd = uloop.timer(max(15, G.interval * 2) * 1000, () => {
+		if (!probing) return;
+		let pid = probe_proc?.pid?.();
+		if (pid) system(`kill -9 ${pid} 2>/dev/null`);
+		probe_proc?.delete?.();
+		probe_proc = null;
+		probe_wd = null;
+		probing = false;
+		log('health probe timed out; reset');
+	});
+	probe_proc = uloop.process(LIBEXEC + '/probe', [ out, ...specs ], {}, () => {
+		probe_wd?.cancel();
+		probe_wd = null;
+		probe_proc = null;
 		probing = false;
 		let ch = health_update(parse_probe(fs.readfile(out) ?? ''));
 		learn_capacity();
