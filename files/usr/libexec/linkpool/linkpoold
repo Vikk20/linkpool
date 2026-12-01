@@ -31,9 +31,9 @@ const NFT_INC = RUN + '/fw4.nft';
 const LIBEXEC = '/usr/libexec/linkpool';
 const MASK = 0x0f000000;
 const FAMS = [ '4', '6' ];
-const PRIOS = [ 5099, 5100, 5101, 5102, 5103 ];
+const PRIOS = [ 5099, 5100, 5101, 5102, 5103, 5104 ];
 const BUCKETS = 20;
-const PRIO_SUPPRESS = 5099, PRIO_MARK = 5100, PRIO_DNS_LOCAL = 5101, PRIO_DNS = 5102, PRIO_SRC = 5103;
+const PRIO_SUPPRESS = 5099, PRIO_MARK = 5100, PRIO_DNS_LOCAL = 5101, PRIO_DNS = 5102, PRIO_SRC_OIF = 5103, PRIO_SRC = 5104;
 const SKIP4 = [ '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
 	'172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4' ];
 const SKIP6 = [ '::/128', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8', 'fd7a:115c:a1e0::/48' ];
@@ -255,6 +255,7 @@ function read_ifaces() {
 		if (dev != l.dev) {
 			l.since = time();
 			l.mtu4 = null; l.mtu6 = null; l.mtu_key = null;
+			l.rx = l.tx = null; // new netdev: counters restart
 		}
 		l.dev = dev; l.dev6 = dev6; l.gw4 = gw4; l.gw6 = gw6;
 		l.addr4 = l.up4 ? a4 : null;
@@ -299,8 +300,9 @@ function read_bytes(l) {
 
 function byte_delta(cur, prev) {
 	if (cur >= prev) return cur - prev;
-	// 32-bit counter wraparound
-	return prev < 4294967296 ? (4294967296 - prev + cur) : null;
+	// 32-bit counter wraparound (only from the top half: a drop from lower
+	// down is a counter reset, e.g. pppoe-wan re-created under the same name)
+	return (prev >= 2147483648 && prev < 4294967296) ? (4294967296 - prev + cur) : null;
 }
 
 function read_rates(dt) {
@@ -314,7 +316,12 @@ function read_rates(dt) {
 		}
 		if (l.rx != null && dt > 0) {
 			let drx = byte_delta(b[0], l.rx), dtx = byte_delta(b[1], l.tx);
-			if (drx != null && dtx != null) {
+			// implausible jump (counter reset mistaken for a wrap): skip a round
+			let lim = max(l.capacity, l.capacity_up, 100) * 10 * 1e6 * dt / 8;
+			if (drx != null && dtx != null && (drx > lim || dtx > lim)) drx = null;
+			if (drx == null || dtx == null) {
+				l.rx_bps = l.tx_bps = 0; l.rx_mbps = l.tx_mbps = 0;
+			} else {
 				l.rx_bps = int(drx * 8 / dt);
 				l.tx_bps = int(dtx * 8 / dt);
 				l.rx_mbps = l.rx_bps / 1e6;
@@ -355,7 +362,7 @@ function learn_capacity() {
 			let util = di ? uu : ud;
 			let cap = l[k];
 			if (rate > cap) cap = min(rate, cfg * 10);
-			else if (loaded && rate >= other_rate && rate > cfg * 0.05)
+			else if (loaded && util >= 0.25 && rate >= other_rate)
 				cap = cap * 0.7 + max(rate * 1.1, cfg * 0.05) * 0.3;
 			else if (!loaded && util < 0.3 && cap < cfg)
 				cap += (cfg - cap) * 0.02;
@@ -368,7 +375,11 @@ function learn_capacity() {
 
 function want_rules(fam) {
 	let r = [], ok = {};
-	let seen_src = {};
+	let seen_src = {}, nsrc = {};
+	for (let l in links) {
+		let a = fam == '4' ? l.addr4 : l.addr6;
+		if (!l.main && l.dev && l['gw' + fam] && a) nsrc[a] = (nsrc[a] ?? 0) + 1;
+	}
 	for (let l in links) {
 		if (l.main || !l.dev) continue;
 		let gw = l['gw' + fam];
@@ -378,6 +389,10 @@ function want_rules(fam) {
 		let fm = `${hex8(l.mark)}/${hex8(MASK)}`;
 		push(r, `priority ${PRIO_SUPPRESS} fwmark ${fm} lookup main suppress_prefixlength 0`);
 		push(r, `priority ${PRIO_MARK} fwmark ${fm} lookup ${l.table}`);
+		// two phones with the same address: device-bound sockets (probes
+		// bound to the netdev) pick their own link's table by oif
+		if (nsrc[a] > 1)
+			push(r, `priority ${PRIO_SRC_OIF} from ${a} oif ${l.dev} lookup ${l.table}`);
 		if (!seen_src[a]) {
 			seen_src[a] = true;
 			push(r, `priority ${PRIO_SRC} from ${a} lookup ${l.table}`);
@@ -985,9 +1000,13 @@ function health_update(res) {
 			h.loss = h.last == null ? loss : h.loss * 0.6 + loss * 0.4;
 			if (r.rtt != null) {
 				h.rtt = h.rtt == null ? r.rtt : h.rtt * 0.6 + r.rtt * 0.4;
-				// idle baseline: tracks the quiet floor; frozen during congestion
-				// so sustained saturation cannot mask bufferbloat
-				h.base = h.base == null ? r.rtt : (r.rtt <= h.base + G.rtt_load ? min(h.base + 1, r.rtt) : h.base);
+				// idle baseline: tracks the quiet floor, creeping up 1 ms a round;
+				// frozen only while the link carries load, so saturation cannot
+				// mask bufferbloat but a lasting path change (new cell / route)
+				// is still followed when quiet
+				let busy = (l.cap_dn > 0 && l.rx_avg / l.cap_dn >= 0.5) || (l.cap_up > 0 && l.tx_avg / l.cap_up >= 0.5);
+				h.base = h.base == null ? r.rtt :
+					(busy && r.rtt > h.base + G.rtt_load) ? h.base : min(h.base + 1, r.rtt);
 			}
 			h.last = time();
 			let before = h.state;
@@ -1017,6 +1036,24 @@ function health_update(res) {
 	return changed;
 }
 
+// kill a process and all its descendants (probe subshells, pings, sleeps)
+function kill_tree(pid) {
+	let kids = {};
+	for (let d in (fs.lsdir('/proc') ?? [])) {
+		if (!match(d, /^[0-9]+$/)) continue;
+		let st = fs.readfile(`/proc/${d}/stat`);
+		let m = st ? match(st, /\) [A-Za-z] ([0-9]+)/) : null;
+		if (m) push(kids[m[1]] ??= [], d);
+	}
+	let all = [], todo = [ '' + pid ];
+	while (length(todo)) {
+		let p = pop(todo);
+		push(all, p);
+		for (let c in (kids[p] ?? [])) push(todo, c);
+	}
+	system(`kill -9 ${join(' ', all)} 2>/dev/null`);
+}
+
 function run_probe() {
 	if (probing) return;
 	let specs = probe_spec();
@@ -1026,7 +1063,7 @@ function run_probe() {
 	probe_wd = uloop.timer(max(15, G.interval * 2) * 1000, () => {
 		if (!probing) return;
 		let pid = probe_proc?.pid?.();
-		if (pid) system(`kill -9 ${pid} 2>/dev/null`);
+		if (pid) kill_tree(pid);
 		probe_proc?.delete?.();
 		probe_proc = null;
 		probe_wd = null;

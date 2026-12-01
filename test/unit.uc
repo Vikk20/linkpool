@@ -27,6 +27,7 @@ eq(sum2, BUCKETS, 'quantize <100% normalizes to BUCKETS');
 eq(byte_delta(500, 100), 400, 'byte_delta normal');
 eq(byte_delta(10, 4294967290), 16, 'byte_delta 32-bit wrap');
 eq(byte_delta(10, 5000000000), null, 'byte_delta 64-bit reset returns null');
+eq(byte_delta(10, 1000000), null, 'byte_delta low-half drop is a reset, not a wrap');
 
 // 3. expand6 canonicalizes both zero-padded and compressed IPv6
 eq(slice(expand6('2001:0db8:0001:0000:0000:0000:0000:0001'), 0, 4), [ '2001', 'db8', '1', '0' ], 'expand6 padded');

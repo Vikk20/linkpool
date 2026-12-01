@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.3] - 2026-12-02
+
+### Fixed
+- Prevent fake rate spikes after `pppoe-wan` / netdev counter resets: reset `rx`/`tx` on device change, restrict 32-bit wraparound to top-half `prev`, and ignore implausible `>10x` rate jumps.
+- Allow idle RTT baseline (`h.base`) to adapt to lasting route/cell-tower changes when the link is quiet (`<50%` utilized), while keeping it frozen under load.
+- Require `>= 25%` utilization (up from `5%`) before downward capacity learning triggers so light background 5G jitter does not drag tether capacity down.
+
 ## [1.2.2] - 2026-12-02
 
 ### Improved
