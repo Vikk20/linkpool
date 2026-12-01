@@ -33,22 +33,30 @@ IPv4 and IPv6.
   connections, IPv4 and IPv6 separately); `ok_count` good rounds = up.
   Latency above `rtt_bad` or loss above `loss_bad` scales a link's share
   down smoothly (to 25 % at worst).
-- **Weights.** `auto`: by capacity (configured Mbit/s, raised by the
-  observed peak) times health; the main WAN keeps at least `min_weight` %
-  while healthy, an extra link at most `max_weight` %. Changes under 10
-  points are ignored (no flapping). If the main WAN has no internet, every
+- **Weights.** `auto`: by capacity (configured Mbit/s, raised by a
+  sustained observed rate; an idle link never lowers it) times a smoothed
+  health factor; the main WAN keeps at least `min_weight` % while healthy,
+  an extra link at most `max_weight` %. Weights move only by `min_step`
+  (15) points or more and at most every `hold_time` (180) s; a link
+  going up or down applies at once. Routine weight changes are logged at
+  debug level, state changes at notice. If the main WAN has no internet, every
   new connection goes to the healthy links and the router's own DNS/NTP
   (`router_failover`) too. `fixed`: the `weight` options.
-- **Balance mode.** `dest` (default): hash of client MAC + destination
-  address, so one site always sees one public IP (logins, banking, games,
-  VoIP keep working). Multi-connection downloads still use every link:
-  once a device has more than `bulk_conns` (6) connections open to one
-  address (browsers open at most 6 per host), the rest are spread per
-  connection (`ct count`); destinations resolved from `bulk_domain` are
-  spread from the first connection (needs `dnsmasq-full` and clients using
-  the router's dnsmasq). `conn`: every connection independently (most throughput, the
-  public IP may change between connections to one site). `host`: a whole
-  device on one link.
+- **Balance mode.**
+  - `dest` (default): hash of client MAC + destination network (/24, /64),
+    so a site always sees one public IP (logins, banking, games, VoIP keep
+    working). Different sites land on different links in proportion to the
+    weights, but a single site — or a handful of sites — can all hash to
+    the same link, so one device downloading from one place may use only
+    one link. Multi-connection downloads still spread: once a device has
+    more than `bulk_conns` (4) connections open to one destination network,
+    the rest are placed per connection (`ct count`). Destinations resolved
+    from `bulk_domain` are spread from the first connection (needs
+    `dnsmasq-full` and clients that use the router's dnsmasq).
+  - `conn`: every new connection picks a link on its own (round robin by
+    weight). Most throughput, but a site may see the client's connections
+    come from two public IPs (some logins/banking sessions break).
+  - `host`: hash of client MAC — a whole device on one link.
 - **Phones.** A hotplug script binds a new netdev whose driver is in
   `driver` (rndis_host, cdc_ether, cdc_ncm, ipheth) to the first link whose
   device is gone, or creates a new link (`tetherN`, up to `max_links`) with
@@ -68,7 +76,7 @@ Prebuilt: download `linkpool-<version>.apk` from the
 [releases](https://github.com/Vikk20/linkpool/releases), then on the router
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.0.0-r1.apk
+apk add --allow-untrusted ./linkpool-1.0.1-r1.apk
 ```
 
 It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no
@@ -105,7 +113,8 @@ hand-installed copy survives `sysupgrade`.
 | rtt_bad / loss_bad | 400 / 20 | ms / % where a link's share starts to shrink |
 | probe4 / probe6 | 1.1.1.1 8.8.8.8 / 2606:4700:4700::1111 2001:4860:4860::8888 | ping targets (lists) |
 | bulk_domain | googleapis.com … | per-connection spreading in `dest` mode (dnsmasq nftset) |
-| bulk_conns | 6 | spread a device's connections to one address beyond this many (0 = off) |
+| bulk_conns | 4 | `dest`/`host`: spread a device's connections to one destination network beyond this many (0 = off) |
+| min_step / hold_time | 15 / 180 | auto weights: smallest change (points), shortest time between changes (s) |
 | exclude_host / exclude_dest / exclude_domain | – | always on the main WAN |
 | router_failover | 1 | router DNS/NTP via an extra link while the WAN has no internet |
 | driver | rndis_host cdc_ether cdc_ncm ipheth | netdev drivers treated as tethering |
@@ -149,8 +158,9 @@ ACL group `linkpool` (`/usr/share/rpcd/acl.d/linkpool.json`): read =
 
 - One connection = one link. A single TCP download never exceeds one
   link's speed; multi-connection downloads and many clients do.
-- In `dest` mode a device's first `bulk_conns` connections to one address
-  share a link.
+- In `dest` mode a device's first `bulk_conns` connections to one
+  destination network share a link; a download from a single site over
+  fewer connections uses one link. Use `conn` for maximum throughput.
 - Extra links are NATed (IPv4 and IPv6): LAN devices appear with the
   phone's address; inbound connections only via the main WAN.
 - Extra links are excluded from flow offloading (CPU forwards them).

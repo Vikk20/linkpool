@@ -21,6 +21,8 @@ const RUN = '/var/run/linkpool';
 const NFT_INC = RUN + '/fw4.nft';
 const LIBEXEC = '/usr/libexec/linkpool';
 const MASK = 0x0f000000;
+const FAMS = [ '4', '6' ];
+const PRIOS = [ 5099, 5100, 5101, 5102 ];
 const BUCKETS = 20;
 const PRIO_SUPPRESS = 5099, PRIO_MARK = 5100, PRIO_DNS = 5101, PRIO_SRC = 5102;
 const SKIP4 = [ '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
@@ -38,9 +40,11 @@ let last_tick = 0, last_probe = 0;
 let flows_total = 0;
 let events = [];         // recent state changes (for status)
 let dnsmasq_sig = null;
+let last_members = {}, last_weights_at = {};
 
-function log(msg) {
-	system(['logger', '-t', 'linkpool', msg]);
+function log(msg, debug) {
+	// state changes at notice level; routine weight moves at debug
+	system([ 'logger', '-t', 'linkpool', '-p', debug ? 'daemon.debug' : 'daemon.notice', msg ]);
 	push(events, { t: time(), msg });
 	if (length(events) > 20)
 		shift(events);
@@ -87,7 +91,9 @@ function load_cfg() {
 		probe4: as_list(g.probe4 ?? [ '1.1.1.1', '8.8.8.8' ]),
 		probe6: as_list(g.probe6 ?? [ '2606:4700:4700::1111', '2001:4860:4860::8888' ]),
 		bulk_domain: as_list(g.bulk_domain),
-		bulk_conns: max(0, num(g.bulk_conns, 6)),
+		bulk_conns: max(0, num(g.bulk_conns, 4)),
+		hold_time: max(0, num(g.hold_time, 180)),
+		min_step: max(5, num(g.min_step, 15)),
 		exclude_host: map(as_list(g.exclude_host), lc),
 		exclude_dest: as_list(g.exclude_dest),
 		exclude_domain: as_list(g.exclude_domain),
@@ -185,7 +191,8 @@ function read_ifaces() {
 		if (dev != l.dev) l.since = time();
 		l.dev = dev; l.gw4 = gw4; l.gw6 = gw6; l.addr4 = l.up4 ? a4 : null; l.addr6 = l.up6 ? a6 : null;
 		if (l.main && l.up4) l.addr4 = a4;
-		for (let f in [ '4', '6' ]) {
+		for (let fi = 0; fi < 2; fi++) {
+		let f = FAMS[fi];
 			let h = l['h' + f];
 			let av = l['up' + f];
 			if (!av && h.avail) { h.state = 'down'; h.fails = 0; h.oks = 0; h.rtt = null; }
@@ -219,7 +226,10 @@ function read_rates(dt) {
 		}
 		l.rx = b[0]; l.tx = b[1];
 		let mbps = l.rx_bps / 1e6;
-		l.peak = max(l.peak * 0.995, mbps);
+		// capacity: a sustained rate (EWMA ~30 s) raises it, an idle link
+		// never lowers it (slow decay, half-life ~2 h)
+		l.rx_avg = (l.rx_avg ?? mbps) * 0.7 + mbps * 0.3;
+		l.peak = max(l.peak * 0.999, l.rx_avg);
 	}
 }
 
@@ -285,7 +295,8 @@ function count_rules(fam) {
 }
 
 function reconcile_rules() {
-	for (let fam in [ '4', '6' ]) {
+	for (let fi = 0; fi < 2; fi++) {
+		let fam = FAMS[fi];
 		// routes: table per link
 		for (let l in links) {
 			if (l.main) continue;
@@ -305,7 +316,7 @@ function reconcile_rules() {
 			continue;
 		}
 		let cmd = '';
-		for (let p in [ PRIO_SUPPRESS, PRIO_MARK, PRIO_DNS, PRIO_SRC ])
+		for (let pi = 0, p = PRIOS[0]; pi < length(PRIOS); p = PRIOS[++pi])
 			cmd += `while ip -${fam} rule del priority ${p} 2>/dev/null; do :; done; `;
 		for (let x in r) cmd += `ip -${fam} rule add ${x}; `;
 		system(cmd);
@@ -314,9 +325,10 @@ function reconcile_rules() {
 }
 
 function teardown_rules() {
-	for (let fam in [ '4', '6' ]) {
+	for (let fi = 0; fi < 2; fi++) {
+		let fam = FAMS[fi];
 		let cmd = '';
-		for (let p in [ PRIO_SUPPRESS, PRIO_MARK, PRIO_DNS, PRIO_SRC ])
+		for (let pi = 0, p = PRIOS[0]; pi < length(PRIOS); p = PRIOS[++pi])
 			cmd += `while ip -${fam} rule del priority ${p} 2>/dev/null; do :; done; `;
 		for (let l in links) if (!l.main) cmd += `ip -${fam} route flush table ${l.table} 2>/dev/null; `;
 		system(cmd);
@@ -326,17 +338,29 @@ function teardown_rules() {
 /* ------------------------------------------------------------ nftables */
 
 function vmap(w) {
-	// bucket ranges -> verdicts; main = return (unmarked)
-	let parts = [], start = 0;
-	for (let i = 0; i < length(links); i++) {
-		let n = w[i];
-		if (n <= 0) continue;
-		let end = start + n - 1;
-		let rng = start == end ? `${start}` : `${start}-${end}`;
-		push(parts, `${rng} : ` + (links[i].main ? 'return' : `jump lp_l${links[i].index}`));
-		start = end + 1;
+	// buckets -> verdicts (main = return, unmarked). Owners are interleaved
+	// (smooth weighted round robin): numgen inc walks the buckets in order,
+	// so contiguous ranges would send runs of new connections to one link
+	let n = length(links), cur = map(links, () => 0), owner = [];
+	for (let b = 0; b < BUCKETS; b++) {
+		let best = -1;
+		for (let i = 0; i < n; i++) {
+			if (w[i] <= 0) continue;
+			cur[i] += w[i];
+			if (best < 0 || cur[i] > cur[best]) best = i;
+		}
+		if (best < 0) return null;
+		cur[best] -= BUCKETS;
+		push(owner, best);
 	}
-	return length(parts) ? `vmap { ${join(', ', parts)} }` : null;
+	let parts = [];
+	for (let b = 0; b < BUCKETS; ) {
+		let e = b;
+		while (e + 1 < BUCKETS && owner[e + 1] == owner[b]) e++;
+		push(parts, (b == e ? `${b}` : `${b}-${e}`) + ' : ' + (links[owner[b]].main ? 'return' : `jump lp_l${links[owner[b]].index}`));
+		b = e + 1;
+	}
+	return `vmap { ${join(', ', parts)} }`;
 }
 
 function set_decl(name, t, flags, elems) {
@@ -379,7 +403,11 @@ function nft_body() {
 	let key4, key6;
 	if (G.balance == 'conn') key4 = key6 = 'numgen inc mod 20';
 	else if (G.balance == 'host') key4 = key6 = 'jhash ether saddr mod 20 seed 0x7e7e';
-	else { key4 = 'jhash ether saddr . ip daddr mod 20 seed 0x7e7e'; key6 = 'jhash ether saddr . ip6 daddr mod 20 seed 0x7e7e'; }
+	else {
+		// per device and destination network (/24, /64): a site's servers share a link
+		key4 = 'jhash ether saddr . ip daddr & 255.255.255.0 mod 20 seed 0x7e7e';
+		key6 = 'jhash ether saddr . ip6 daddr & ffff:ffff:ffff:ffff:: mod 20 seed 0x7e7e';
+	}
 	let v4 = vmap(map(links, (l) => l.w4)), v6 = vmap(map(links, (l) => l.w6));
 	b += `\tchain lp_bal4 {\n` + (v4 ? `\t\t${key4} ${v4}\n` : '') + '\t}\n';
 	b += `\tchain lp_bal6 {\n` + (v6 ? `\t\t${key6} ${v6}\n` : '') + '\t}\n';
@@ -405,8 +433,8 @@ function nft_body() {
 			// (a multi-connection download; browsers keep to 6 per host):
 			// the rest of them spread per connection
 			if (G.bulk_conns > 0) {
-				b += `\t\tadd @lp_cnt4 { ether saddr . ip daddr ct count over ${G.bulk_conns} } goto lp_rnd4\n`;
-				b += `\t\tadd @lp_cnt6 { ether saddr . ip6 daddr ct count over ${G.bulk_conns} } goto lp_rnd6\n`;
+				b += `\t\tadd @lp_cnt4 { ether saddr . ip daddr & 255.255.255.0 ct count over ${G.bulk_conns} } goto lp_rnd4\n`;
+				b += `\t\tadd @lp_cnt6 { ether saddr . ip6 daddr & ffff:ffff:ffff:ffff:: ct count over ${G.bulk_conns} } goto lp_rnd6\n`;
 			}
 			b += '\t\tmeta nfproto ipv4 goto lp_bal4\n\t\tmeta nfproto ipv6 goto lp_bal6\n';
 		}
@@ -542,7 +570,7 @@ function weights(fam) {
 		if (!(i in cand)) { base[i] = 0; continue; }
 		if (G.weight_mode == 'fixed') base[i] = max(0, l.weight);
 		else {
-			base[i] = max(l.capacity, l.peak) * (h.factor ?? 1);
+			base[i] = max(l.capacity, l.peak) * (h.factor_s ?? 1);
 		}
 	}
 	let sum = 0;
@@ -575,22 +603,27 @@ function weights(fam) {
 
 function recompute(force) {
 	let changed = !!force;
-	for (let fam in [ '4', '6' ]) {
+	for (let fi = 0; fi < 2; fi++) {
+		let fam = FAMS[fi];
 		let w = weights(fam);
 		let cur = map(links, (l) => l['w' + fam] ?? 0);
-		let members_changed = false, maxdiff = 0;
+		// members: links usable now (healthy); a change there applies at once
+		let mem = join(',', map(links, (l) => (l['h' + fam].avail && l['h' + fam].state == 'up') ? 1 : 0)) + (G.enabled ? '' : 'off');
+		let members_changed = mem != last_members[fam], maxdiff = 0;
 		for (let i = 0; i < length(links); i++) {
-			if ((w[i] > 0) != (cur[i] > 0)) members_changed = true;
 			maxdiff = max(maxdiff, w[i] > cur[i] ? w[i] - cur[i] : cur[i] - w[i]);
 		}
-		// hysteresis: auto weights move only by >= 10 points
-		if (members_changed || maxdiff >= 2 || (G.weight_mode == 'fixed' && maxdiff > 0)) {
-			if (maxdiff > 0) {
-				changed = true;
-				for (let i = 0; i < length(links); i++) links[i]['w' + fam] = w[i];
-				log(`IPv${fam} weights: ` + join(' ', map(links, (l) => `${l.name}=${l['w' + fam] * 100 / BUCKETS}%`)));
-			}
+		// hysteresis: auto weights move by >= min_step points, at most every hold_time s
+		let held = time() - (last_weights_at[fam] ?? 0) < G.hold_time;
+		let apply = !!force || members_changed || (G.weight_mode == 'fixed' && maxdiff > 0) ||
+			(!held && maxdiff * 100 / BUCKETS >= G.min_step);
+		if (apply && maxdiff > 0) {
+			changed = true;
+			for (let i = 0; i < length(links); i++) links[i]['w' + fam] = w[i];
+			last_weights_at[fam] = time();
+			log(`IPv${fam} weights: ` + join(' ', map(links, (l) => `${l.name}=${l['w' + fam] * 100 / BUCKETS}%`)), !members_changed);
 		}
+		last_members[fam] = mem;
 	}
 	reconcile_rules();
 	if (changed) apply_nft(false);
@@ -666,7 +699,8 @@ function parse_probe(out) {
 function health_update(res) {
 	let changed = false;
 	for (let l in links)
-		for (let f in [ '4', '6' ]) {
+		for (let fi = 0; fi < 2; fi++) {
+		let f = FAMS[fi];
 			let h = l['h' + f];
 			if (!h.avail) continue;
 			let r = res[l.name + '/' + f];
@@ -687,10 +721,12 @@ function health_update(res) {
 			// quality factor: 1 = fine; down to 0.25 with latency above rtt_bad
 			// or loss above loss_bad (smooth, so load-induced latency does
 			// not flip a link's share back and forth)
-			let f = 1;
-			if ((h.rtt ?? 0) > G.rtt_bad) f = G.rtt_bad / h.rtt;
-			if (h.loss > G.loss_bad) f *= G.loss_bad / h.loss;
-			h.factor = h.state == 'up' ? max(0.25, f) : 0;
+			let qf = 1;
+			if ((h.rtt ?? 0) > G.rtt_bad) qf = G.rtt_bad / h.rtt;
+			if (h.loss > G.loss_bad) qf *= G.loss_bad / h.loss;
+			h.factor = h.state == 'up' ? max(0.25, qf) : 0;
+			// smoothed (~1 min) for the weights, so one slow round moves nothing
+			h.factor_s = (h.factor_s == null || !h.factor) ? h.factor : h.factor_s * 0.8 + h.factor * 0.2;
 			h.degraded = h.state == 'up' && h.factor < 0.9;
 			if (before != h.state) {
 				changed = true;

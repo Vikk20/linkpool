@@ -16,6 +16,10 @@ config global 'global'
 	# auto = by capacity (configured Mbps, raised by observed peak) and
 	#        health (latency/loss); fixed = the 'weight' options as given
 	option weight_mode 'auto'
+	# auto weights change by at least min_step points, at most every
+	# hold_time s (a link going up/down applies at once)
+	option min_step '15'
+	option hold_time '180'
 	option interval '10'
 	# health: consecutive failed / good probe rounds to change state
 	option fail_count '3'
@@ -34,10 +38,10 @@ config global 'global'
 	list bulk_domain 'gvt1.com'
 	list bulk_domain 'dl.google.com'
 	list bulk_domain 'steamcontent.com'
-	# dest/host mode: a device's connections to one address beyond this many
-	# are spread per connection too (multi-connection downloads; browsers
-	# open at most 6 per host). 0 = off
-	option bulk_conns '6'
+	# dest/host mode: a device's connections to one destination network
+	# (/24, /64) beyond this many are spread per connection too
+	# (multi-connection downloads). 0 = off
+	option bulk_conns '4'
 	# always on the main WAN: devices (MAC), destinations (CIDR), domains
 	#list exclude_host 'aa:bb:cc:dd:ee:ff'
 	#list exclude_dest '203.0.113.0/24'
