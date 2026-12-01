@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [1.2.0] - 2026-12-02
+
+### Added
+- Strict directional overflow-catcher mode in `balance auto` (`spill_idle '0'` default): `bulk_domain`, `bulk_conns`, and new connections stay on the primary link while it has headroom, overflowing separately per direction (`busy_dn`, `busy_up`) via `wd` / `wu`.
+- Fast 1-round overflow engagement at `>= 95%` instantaneous utilization or bufferbloat (`2` rounds at `>= overflow_at`), aggregate demand clear hysteresis, and `15s` conntrack scan (`>1.5 MB`, `3x` tx/rx) for upload learning.
+- Automatic `net.netfilter.nf_conntrack_acct=1` enablement when `learn_upload` is active.
+- Duplicate tether IPv4 protection in `want_rules` / `probe_spec` (falls back to device binding when two phones share an IP).
+- Hotplug unplug (`remove`) kick in `35-linkpool`.
+- Unit test suite (`test/unit.uc`), check runner (`test/check.sh`), and GitHub Actions CI/CD workflows.
+
+### Fixed
+- IPv6 `main` WAN detection for IA_PD-only `wan_6` interfaces and fallback ping binding (`dev6` / `dev`).
+- Downward capacity learning no longer blocked below 50% of overstated configured capacity; idle RTT baseline (`h.base`) freezes during congestion.
+- `pmtu` IPv4 probes use `-M do` when supported, faster binary search timeouts (`-W 1`), and immediate `mtu_default` MSS clamping until probe finishes.
+- `probe` and `parse_probe` support both BusyBox `ping` and `iputils-ping` (`-A` detection and output parsing).
+- `fw4` reload desync: `kick()` re-applies flowtable exclusion and clears stale `learned_up` state when dynamic sets are wiped.
+- `router_failover` preserves specific LAN/VPN routes in `main` (`PRIO_DNS_LOCAL 5101` with `suppress_prefixlength 0`).
+- `scan_flows()` canonicalizes IPv6 prefixes, excludes router WAN IPs and non-LAN IPv6 sources, and batches `nft add element` calls.
+- Named `wan` firewall zone detection in `uci-defaults` and `bind`, plus immediate firewall reload on live install.
+- 32-bit byte counter wraparound handling, `ethtool -S` counter variant matching, `quantize()` normalization when `< 100%`, and `set_cfg` `weights` / empty MAC list validation.
+
+## [1.1.1] - 2026-12-02
+- Links carrying active traffic (`alive_kbps`) are not failed by ICMP probe loss.
+
+## [1.1.0] - 2026-12-02
+- `auto` primary-first + overflow mode, per-direction learned capacity, and upload destination learning.
+
+## [1.0.1] - 2026-12-02
+- Steadier auto weights (`min_step`, `hold_time`), per-destination network spread, interleaved buckets.
+
+## [1.0.0] - 2026-12-02
+- Initial release.

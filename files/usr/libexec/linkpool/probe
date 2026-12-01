@@ -8,15 +8,17 @@
 out=$1; shift
 tmp="$out.d"
 rm -rf "$tmp"; mkdir -p "$tmp"
+adapt=""
+ping -h 2>&1 | grep -q -- '-A' && adapt="-A"
 for s in "$@"; do
 	IFS=, read -r name fam bind t1 t2 <<EOF2
 $s
 EOF2
 	(
-		r=$(ping -"$fam" -c 3 -A -W 2 -w 4 -I "$bind" "$t1" 2>&1)
+		r=$(ping -"$fam" -c 3 $adapt -W 2 -w 4 -I "$bind" "$t1" 2>&1)
 		case "$r" in
-		*" 0 packets received"*)
-			[ -n "$t2" ] && [ "$t2" != "$t1" ] && r=$(ping -"$fam" -c 3 -A -W 2 -w 4 -I "$bind" "$t2" 2>&1) ;;
+		*" 0 packets received"*|*" 0 received"*)
+			[ -n "$t2" ] && [ "$t2" != "$t1" ] && r=$(ping -"$fam" -c 3 $adapt -W 2 -w 4 -I "$bind" "$t2" 2>&1) ;;
 		esac
 		printf '@@ %s %s\n%s\n' "$name" "$fam" "$r" > "$tmp/$name.$fam"
 	) &

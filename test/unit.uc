@@ -1,0 +1,120 @@
+// Unit tests for linkpoold core logic (run via LINKPOOL_TEST=test/unit.uc)
+let failures = 0;
+function ok(cond, msg) {
+	if (!cond) { warn(`FAIL: ${msg}\n`); failures++; }
+}
+function eq(a, b, msg) {
+	if (sprintf('%J', a) != sprintf('%J', b)) {
+		warn(`FAIL: ${msg}: got ${sprintf('%J', a)}, expected ${sprintf('%J', b)}\n`);
+		failures++;
+	}
+}
+function has(str, sub, msg) {
+	if (index(str, sub) < 0) { warn(`FAIL: ${msg}: missing '${sub}' in:\n${str}\n`); failures++; }
+}
+function lacks(str, sub, msg) {
+	if (index(str, sub) >= 0) { warn(`FAIL: ${msg}: unexpected '${sub}' in:\n${str}\n`); failures++; }
+}
+
+// 1. quantize sums to BUCKETS even when min_weight + max_weight < 100
+let q1 = quantize([ 50, 50 ]);
+eq(q1, [ 10, 10 ], 'quantize 50/50');
+let q2 = quantize([ 30, 50 ]);
+let sum2 = 0; for (let x in q2) sum2 += x;
+eq(sum2, BUCKETS, 'quantize <100% normalizes to BUCKETS');
+
+// 2. byte_delta handles normal + 32-bit wraparound
+eq(byte_delta(500, 100), 400, 'byte_delta normal');
+eq(byte_delta(10, 4294967290), 16, 'byte_delta 32-bit wrap');
+eq(byte_delta(10, 5000000000), null, 'byte_delta 64-bit reset returns null');
+
+// 3. expand6 canonicalizes both zero-padded and compressed IPv6
+eq(slice(expand6('2001:0db8:0001:0000:0000:0000:0000:0001'), 0, 4), [ '2001', 'db8', '1', '0' ], 'expand6 padded');
+eq(slice(expand6('2001:db8:1::1'), 0, 4), [ '2001', 'db8', '1', '0' ], 'expand6 compressed');
+
+// 4. parse_probe parses both BusyBox and iputils-ping formats
+let bb = '@@ wan 4\n3 packets transmitted, 3 packets received, 0% packet loss\nround-trip min/avg/max = 10.1/12.5/15.0 ms\n';
+let ipu = '@@ tether 4\n3 packets transmitted, 2 received, 33% packet loss\n64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=20.0 ms\n64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=30.0 ms\n';
+let pr = parse_probe(bb + ipu);
+eq(pr['wan/4'].recv, 3, 'parse_probe busybox recv');
+eq(pr['tether/4'].recv, 2, 'parse_probe iputils recv');
+ok(pr['tether/4'].rtt == 30, 'parse_probe median/upper rtt');
+
+// 4b. parse_ethtool_bytes supports RxBytes and rx_bytes formats
+eq(parse_ethtool_bytes('NIC statistics:\n     RxBytes: 12345\n     TxBytes: 67890\n'), [ 12345, 67890 ], 'ethtool RxBytes/TxBytes');
+eq(parse_ethtool_bytes('NIC statistics:\n     rx_bytes: 111\n     tx_bytes: 222\n'), [ 111, 222 ], 'ethtool rx_bytes/tx_bytes');
+
+// 5. directional busy + aggregate clear hysteresis
+let g_base = {
+	enabled: true, scope: 'lan', lan_device: 'br-lan', balance: 'auto',
+	primary: null, overflow_at: 80, spill_idle: false, weight_mode: 'auto',
+	rtt_load: 80, loss_bad: 20, learn_upload: true, bulk_conns: 4,
+	bulk_domain: [], exclude_host: [], exclude_dest: [], exclude_domain: [], host: []
+};
+let l_wan = { name: 'wan', main: true, index: 0, mark: 0, dev: 'eth1', cap_dn: 100, cap_up: 20,
+	rx_avg: 0, tx_avg: 0, rx_mbps: 0, tx_mbps: 0,
+	wd4: 10, wd6: 10, wu4: 14, wu6: 14, h4: { avail: true, state: 'up' }, h6: { avail: true, state: 'up' } };
+let l_tet = { name: 'tether', main: false, index: 1, mark: 0x01000000, dev: 'usb0', cap_dn: 100, cap_up: 10,
+	rx_avg: 0, tx_avg: 0, rx_mbps: 0, tx_mbps: 0,
+	wd4: 10, wd6: 10, wu4: 6, wu6: 6, mtu4: 1400, mtu6: 1400,
+	h4: { avail: true, state: 'up' }, h6: { avail: true, state: 'up' } };
+
+set_state(g_base, [ l_wan, l_tet ], { '4': null, '6': null });
+
+// 5a. Idle: 0% tether in lp_first4, lp_spill4, lp_spillup4
+let p0 = update_busy('4', 0, [ 0, 1 ]);
+ok(!p0.busy && !p0.busy_dn && !p0.busy_up, 'idle not busy');
+set_state(g_base, [ l_wan, l_tet ], { '4': p0, '6': p0 });
+let objs_idle = {};
+for (let o in nft_objects()) objs_idle[o.name] = o.rules;
+lacks(objs_idle.lp_first4, 'lp_l1', 'idle lp_first4 stays on primary');
+lacks(objs_idle.lp_spill4, 'lp_l1', 'idle lp_spill4 stays on primary');
+lacks(objs_idle.lp_spillup4, 'lp_l1', 'idle lp_spillup4 stays on primary');
+
+// 5b. Upload saturation only: 2 ticks >= 80% upload -> busy_up only, uses wu (14/6)
+l_wan.tx_mbps = 18; l_wan.tx_avg = 10;
+let p1 = update_busy('4', 0, [ 0, 1 ]);
+ok(!p1.busy, '1 round not busy yet');
+set_state(g_base, [ l_wan, l_tet ], { '4': p1, '6': p1 });
+let p2 = update_busy('4', 0, [ 0, 1 ]);
+ok(p2.busy_up && !p2.busy_dn, '2 rounds upload saturates busy_up only');
+set_state(g_base, [ l_wan, l_tet ], { '4': p2, '6': p2 });
+let objs_up = {};
+for (let o in nft_objects()) objs_up[o.name] = o.rules;
+has(objs_up.lp_spillup4, 'lp_l1', 'upload busy spills lp_spillup4 to tether');
+has(objs_up.lp_first4, 'lp_l1', 'upload busy overflows lp_first4 to tether');
+// Check tether gets 6 buckets (30%) from wu, NOT 10 buckets (50%) from wd
+let m_up = match(objs_up.lp_spillup4, /lp_l1/g);
+eq(length(m_up), 6, 'upload busy uses wu (6/20 buckets for tether)');
+
+// 5c. Oscillation prevention: WAN drops to 40% (8 Mbps) while tether carries 8 Mbps -> sum = 16 Mbps (80% >= 60%) stays busy
+l_wan.tx_mbps = 8; l_wan.tx_avg = 8; l_tet.tx_avg = 8;
+p2.up.since = time() - 120;
+set_state(g_base, [ l_wan, l_tet ], { '4': p2, '6': p2 });
+for (let r = 0; r < 4; r++) {
+	let px = update_busy('4', 0, [ 0, 1 ]);
+	ok(px.busy_up, 'aggregate demand prevents premature clear');
+	set_state(g_base, [ l_wan, l_tet ], { '4': px, '6': px });
+}
+
+// 5d. Download saturation only: known upload destinations stay on primary
+l_wan.tx_mbps = 0; l_wan.tx_avg = 0; l_tet.tx_avg = 0;
+l_wan.rx_mbps = 90; l_wan.rx_avg = 90;
+let pd1 = { primary: 0, dn: { busy: true, n: 0, since: time(), util: 90 }, up: { busy: false, n: 0, since: 0, util: 0 }, busy: true, busy_dn: true, busy_up: false, util: 90, util_dn: 90, util_up: 0 };
+set_state(g_base, [ l_wan, l_tet ], { '4': pd1, '6': pd1 });
+let objs_dn = {};
+for (let o in nft_objects()) objs_dn[o.name] = o.rules;
+lacks(objs_dn.lp_spillup4, 'lp_l1', 'download-only busy keeps lp_spillup4 on primary');
+has(objs_dn.lp_spill4, 'lp_l1', 'download-only busy spills lp_spill4 to tether');
+has(objs_dn.lp_first4, 'lp_l1', 'download-only busy overflows lp_first4 to tether');
+has(objs_dn.lp_first4, '@lp_up4', 'download-only busy protects @lp_up4 in lp_first4');
+
+// 5e. Fast 1-round trigger at >= 95% instantaneous utilization
+l_wan.tx_mbps = 19; l_wan.tx_avg = 5; l_wan.rx_mbps = 0; l_wan.rx_avg = 0;
+set_state(g_base, [ l_wan, l_tet ], { '4': null, '6': null });
+let pf = update_busy('4', 0, [ 0, 1 ]);
+ok(pf.busy_up && !pf.busy_dn, '1 round >= 95% triggers busy_up immediately');
+
+if (failures) { warn(`${failures} test(s) failed\n`); return failures; }
+print('ALL UNIT TESTS PASSED\n');
+return 0;

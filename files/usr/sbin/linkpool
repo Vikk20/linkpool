@@ -16,15 +16,19 @@ function rate(b) {
 	return b >= 1e6 ? sprintf('%.1f Mb/s', b / 1e6) : sprintf('%d kb/s', b / 1e3);
 }
 function print_status(s) {
+	let busy_dir = (s.busy_dn && s.busy_up) ? 'busy dn/up' : s.busy_dn ? 'busy dn' : s.busy_up ? 'busy up' : null;
+	let util_txt = `${s.primary_util_dn ?? s.primary_util ?? 0}%/${s.primary_util_up ?? 0}%`;
 	printf('linkpool %s, scope %s%s, balance %s%s, weights %s, %d flows tracked\n',
 		s.enabled ? 'ON' : 'OFF', s.scope,
 		s.scope == 'hosts' ? ` (${join(' ', s.hosts)})` : '', s.balance,
-		s.balance == 'auto' ? ` (primary ${s.primary}${s.busy ? ', busy' : ''}, ${s.primary_util}%)` : '',
+		s.balance == 'auto' ? ` (primary ${s.primary}${busy_dir ? `, ${busy_dir}` : ''}, ${util_txt})` : '',
 		s.weight_mode, s.flows_total);
 	for (let w in (s.warnings ?? [])) printf('warning: %s\n', w);
 	for (let l in s.links) {
+		let wd = l.up4 ? l.weight4 : l.weight6;
+		let wu = l.up4 ? (l.weight_up4 ?? 0) : (l.weight_up6 ?? 0);
 		printf('%-8s %-8s %-11s %-8s dn %3d%% up %3d%%  cap %d/%d  rx %-11s tx %-11s flows %-5d', l.name, l.device ?? '-', l.state,
-			l.role ?? '', l.weight4, l.weight_up4 ?? 0, l.capacity_est ?? 0, l.capacity_up_est ?? 0, rate(l.rx_bps), rate(l.tx_bps), l.flows);
+			l.role ?? '', wd, wu, l.capacity_est ?? 0, l.capacity_up_est ?? 0, rate(l.rx_bps), rate(l.tx_bps), l.flows);
 		printf(' rtt %s/%s ms', l.health4.rtt ?? '-', l.health6.rtt ?? '-');
 		if (!l.main) printf(' mtu %s/%s', l.mtu4 ?? '-', l.mtu6 ?? '-');
 		print('\n');
@@ -50,7 +54,12 @@ case 'weights':
 	if (a[1] == 'auto') done(call('set', { weight_mode: 'auto' }));
 	else {
 		let w = {};
-		for (let x in slice(a, 1)) { let m = match(x, /^([^=]+)=([0-9]+)$/); if (m) w[m[1]] = +m[2]; }
+		for (let x in slice(a, 1)) {
+			let m = match(x, /^([^=]+)=([0-9]+)$/);
+			if (!m) { warn(`linkpool: invalid weight '${x}' (expected NAME=PCT)\n`); exit(1); }
+			w[m[1]] = +m[2];
+		}
+		if (!length(keys(w))) { warn('linkpool: weights requires auto or NAME=PCT...\n'); exit(1); }
 		done(call('set', { weight_mode: 'fixed', weights: w }));
 	}
 	break;

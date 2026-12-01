@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main, 'feat/**' ]
+  pull_request:
+    branches: [ master, main ]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run shell syntax, shellcheck, JSON, ucode compile, and unit tests
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work alpine:edge sh -c '
+            apk add --no-cache -q ucode shellcheck jq &&
+            ./test/check.sh
+          '
+
+  build-apk:
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OpenWrt .apk package
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work alpine:edge sh -c '
+            apk add --no-cache -q fakeroot &&
+            ./build-apk.sh
+          '
+          apk_file=$(ls dist/linkpool-*.apk)
+          test -s "$apk_file"
+          ls -lh "$apk_file"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linkpool-apk
+          path: dist/linkpool-*.apk
+          if-no-files-found: error

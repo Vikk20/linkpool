@@ -1,0 +1,2 @@
+function cursor() {}
+export { cursor };

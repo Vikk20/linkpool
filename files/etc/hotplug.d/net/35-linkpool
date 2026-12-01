@@ -1,7 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# linkpool: bind a newly appeared phone-tethering netdev to a link
-[ "$ACTION" = add ] || exit 0
+# linkpool: bind a newly appeared phone-tethering netdev, or kick on unplug
 [ -n "$INTERFACE" ] || exit 0
-/usr/libexec/linkpool/bind "$INTERFACE" >/dev/null 2>&1 &
+case "$ACTION" in
+add)
+	/usr/libexec/linkpool/bind "$INTERFACE" >/dev/null 2>&1 & ;;
+remove)
+	grep -qxF "$INTERFACE" /var/run/linkpool/devs 2>/dev/null && \
+		ubus -t 2 call linkpool kick >/dev/null 2>&1 & ;;
+esac
 exit 0

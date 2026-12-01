@@ -74,7 +74,7 @@ fi
 
 zone_add() { # network name -> wan zone
 	local z
-	z=$(uci show firewall | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='wan'$/\1/p" | head -n1)
+	z=$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -n1)
 	[ -n "$z" ] || return 0
 	uci -q get firewall."$z".network | grep -qw "$1" || uci add_list firewall."$z".network="$1"
 }
@@ -85,6 +85,7 @@ if [ -n "$free" ]; then
 	[ -n "$i6" ] && uci set network."$i6".device="$dev"
 	logger -t linkpool "bind: $dev ($drv) -> link $free ($i4/$i6)"
 else
+	maxl=3
 	config_get maxl global max_links 3
 	[ "$nlinks" -lt "$maxl" ] || { logger -t linkpool "bind: $dev ($drv) ignored, max_links $maxl"; exit 0; }
 	n=$((maxidx + 1)); [ "$n" -le 15 ] || exit 0
@@ -108,6 +109,7 @@ set linkpool.$name.index=$n
 set linkpool.$name.iface4=$i4
 set linkpool.$name.iface6=$i6
 set linkpool.$name.capacity=100
+set linkpool.$name.capacity_up=10
 set linkpool.$name.weight=30
 set linkpool.$name.max_weight=80
 set linkpool.$name.mtu=auto

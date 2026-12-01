@@ -29,7 +29,7 @@ EOF2
 fi
 uci commit network
 
-z=$(uci show firewall | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='wan'$/\1/p" | head -n1)
+z=$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -n1)
 if [ -n "$z" ]; then
 	for n in $i4 $i6; do
 		uci -q get firewall."$z".network | grep -qw "$n" || uci add_list firewall."$z".network="$n"
@@ -46,4 +46,5 @@ set firewall.linkpool_nft.path=/var/run/linkpool/fw4.nft
 set firewall.linkpool_nft.position=table-post
 EOF2
 uci commit firewall
+[ -z "$IPKG_INSTROOT" ] && /etc/init.d/firewall reload >/dev/null 2>&1 || true
 exit 0

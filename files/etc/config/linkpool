@@ -19,6 +19,10 @@ config global 'global'
 	#   host = hash(device MAC): a whole device on one link
 	option balance 'auto'
 	option overflow_at '80'
+	# 0 = strict overflow catcher: bulk_domain / bulk_conns stay on primary
+	# while it has headroom, spilling only when primary is saturated;
+	# 1 = always spread bulk_domain / bulk_conns across all healthy links
+	option spill_idle '0'
 	# remember destinations that upload (>3 MB, mostly sent) for an hour and
 	# spread their bulk connections by upload capacity
 	option learn_upload '1'
