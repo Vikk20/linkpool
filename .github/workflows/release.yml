@@ -36,21 +36,74 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build .apk and checksums
+      - name: Prepare signing key
+        run: |
+          test -n "${{ secrets.APK_SIGN_KEY }}"
+          printf '%s\n' "${{ secrets.APK_SIGN_KEY }}" > "$RUNNER_TEMP/linkpool.key"
+          chmod 600 "$RUNNER_TEMP/linkpool.key"
+
+      - name: Build signed .apk and checksums
         run: |
           mkdir -p build dist
-          docker run --rm -e UID="$(id -u)" -e GID="$(id -g)" -v "$PWD:/work" -w /work alpine:edge sh -c '
-            apk add --no-cache -q fakeroot &&
-            ./build-apk.sh &&
-            (cd dist && sha256sum linkpool-*.apk > SHA256SUMS) &&
-            chown -R "$UID:$GID" build dist
-          '
+          docker run --rm -e UID="$(id -u)" -e GID="$(id -g)" \
+            -e APK_SIGN_KEY=/key/linkpool.key \
+            -v "$PWD:/work" -v "$PWD/linkpool.pem:/keys/linkpool.pem:ro" \
+            -v "$RUNNER_TEMP:/key:ro" -w /work alpine:edge sh -c '
+              apk add --no-cache -q fakeroot &&
+              ./build-apk.sh &&
+              apk verify --keys-dir /keys /work/dist/linkpool-*.apk &&
+              (cd dist && sha256sum linkpool-*.apk > SHA256SUMS) &&
+              chown -R "$UID:$GID" build dist
+            '
           ls -lh dist/
 
+      - name: Update signed apk repository (gh-pages)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf pages
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pages
+          else
+            mkdir -p pages
+            git -C pages init -b gh-pages
+            git -C pages remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          cp dist/linkpool-*.apk linkpool.pem pages/
+          touch pages/.nojekyll
+          cat > pages/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8"><title>linkpool apk feed</title>
+          <pre>wget -O /etc/apk/keys/linkpool.pem https://vikk20.github.io/linkpool/linkpool.pem
+          echo "https://vikk20.github.io/linkpool/packages.adb" &gt; /etc/apk/repositories.d/linkpool.list
+          apk update &amp;&amp; apk add linkpool</pre>
+          EOF
+          docker run --rm -e UID="$(id -u)" -e GID="$(id -g)" \
+            -v "$PWD/pages:/pages" -v "$PWD/linkpool.pem:/keys/linkpool.pem:ro" \
+            -v "$RUNNER_TEMP:/key:ro" alpine:edge sh -c '
+              apk mkndx --keys-dir /keys --sign-key /key/linkpool.key \
+                --description "linkpool OpenWrt apk repository" \
+                --output /pages/packages.adb /pages/linkpool-*.apk &&
+              apk verify --keys-dir /keys /pages/packages.adb &&
+              chown "$UID:$GID" /pages/packages.adb
+            '
+          git -C pages config user.name "github-actions[bot]"
+          git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C pages add -A
+          if ! git -C pages diff --cached --quiet; then
+            git -C pages commit -m "Publish linkpool apk feed ($(basename dist/linkpool-*.apk))"
+            git -C pages push origin gh-pages
+          fi
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/linkpool.key"
+
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             dist/linkpool-*.apk
             dist/SHA256SUMS
+            linkpool.pem

@@ -12,6 +12,14 @@ Tested on OpenWrt 25.12 (apk, fw4/nftables, kernel 6.12), MediaTek MT7986
 (aarch64_cortex-a53), PPPoE WAN + Android phone over USB (rndis_host),
 IPv4 and IPv6.
 
+## vs mwan3
+
+- **fw4 / nftables native:** written in `ucode` + native `nftables` (`fw4`), no `iptables`/`iptables-nft`/`ipset` shims on OpenWrt 24.10/25.12.
+- **Primary-first overflow (`balance auto`):** keeps normal traffic on the main WAN until download or upload saturates (`overflow_at` or `rtt_load` bloat), rather than splitting every connection across links or failover-only.
+- **Adaptive capacity & health:** learns real throughput and an idle RTT baseline per direction, shifts overflow weights to spare headroom under load, and avoids false ping-fails while traffic is flowing (`alive_kbps`).
+- **Zero-config USB tethering:** hotplug auto-binds `rndis_host`/`cdc_ether`/`cdc_ncm`/`ipheth`, masquerades single-`/64` phone IPv6 with dynamic PMTU/MSS clamping, and excludes extra links from fw4 flow offloading.
+- **Same core model:** per-connection balancing with no VPS or tunnel (a single TCP connection still uses one link).
+
 ## How it works
 
 - **Policy (`balance auto`, default): primary first + directional overflow.**
@@ -116,30 +124,45 @@ pbr/VPN/Tailscale (`mark & 0x00ff0000`), `exclude_host`, `exclude_dest`,
 
 ## Install
 
-Prebuilt: download `linkpool-<version>.apk` from the
-[releases](https://github.com/Vikk20/linkpool/releases), then on the router
+### Signed `apk` repository (recommended — supports `apk upgrade`)
+
+One-time setup on OpenWrt 25.12+:
 
 ```sh
-apk add --allow-untrusted ./linkpool-1.2.8-r1.apk
+wget -O /etc/apk/keys/linkpool.pem https://vikk20.github.io/linkpool/linkpool.pem
+echo "https://vikk20.github.io/linkpool/packages.adb" > /etc/apk/repositories.d/linkpool.list
+apk update
+apk add linkpool
 ```
 
-It creates network interfaces `tether` (DHCP) and `tether6` (DHCPv6, no
-prefix request) on `usb0` if missing, adds them to the `wan` zone, adds the
-two fw4 includes and starts the service. Plug in the phone and turn on USB
-tethering.
+Keep up to date with `apk update && apk upgrade`.
 
-From source, without an SDK (needs apk-tools 3 with `apk mkpkg`, e.g. on a
-Linux PC or in an `alpine:edge` container; the `apk` on OpenWrt itself is
-built without `mkpkg`):
+On first install, it creates network interfaces `tether` (DHCP) and `tether6`
+(DHCPv6, `reqprefix no`) on `usb0` if missing, adds them to the `wan` zone,
+adds the two fw4 includes, and starts the service. Plug in the phone and turn
+on USB tethering.
+
+### Prebuilt `.apk` or from source
+
+Download `linkpool-<version>.apk` from
+[releases](https://github.com/Vikk20/linkpool/releases) and install on the
+router (add `--allow-untrusted` if you didn't install `linkpool.pem` into
+`/etc/apk/keys/`):
+
+```sh
+apk add --allow-untrusted ./linkpool-<version>.apk
+```
+
+Build from source without an SDK (needs `apk-tools` 3 with `apk mkpkg`, e.g.
+on a Linux PC or `alpine:edge`; OpenWrt's own `apk` lacks `mkpkg`):
 
 ```sh
 ./build-apk.sh            # -> dist/linkpool-<version>.apk
 ```
 
-or drop the directory into an OpenWrt SDK/buildroot feed (`Makefile`).
-
-The package lists its files in `/lib/upgrade/keep.d/linkpool`, so a
-hand-installed copy survives `sysupgrade`.
+Or drop the directory into an OpenWrt SDK/buildroot feed (`Makefile`).
+`/lib/upgrade/keep.d/linkpool` preserves files across `sysupgrade` for
+hand-installed copies.
 
 ## Testing
 

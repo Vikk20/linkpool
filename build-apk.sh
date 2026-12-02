@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Build linkpool-<ver>.apk (noarch) with apk-tools v3 `apk mkpkg`, no SDK.
 #   ./build-apk.sh            -> dist/linkpool-<ver>.apk
-#   APK=/path/to/apk ./build-apk.sh
+#   APK=/path/to/apk APK_SIGN_KEY=/path/to/key.pem ./build-apk.sh
 set -eu
 cd "$(dirname "$0")"
 NAME=linkpool
 VERSION=$(sed -n 's/^PKG_VERSION:=//p' Makefile)-r$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
 DEPENDS=$(sed -n 's/^PKG_APK_DEPENDS:=//p' Makefile)
 APK=${APK:-apk}
+SIGN_KEY=${APK_SIGN_KEY:-}
 "$APK" mkpkg --help 2>&1 | grep -q -- '--info' || {
 	echo "need apk-tools 3 with 'apk mkpkg' (OpenWrt's own apk is built without it; build on a PC or in alpine:edge, or set APK=)" >&2
 	exit 1
@@ -44,7 +45,7 @@ unshare -r true 2>/dev/null && ROOTWRAP="unshare -r"
 [ -z "$ROOTWRAP" ] && command -v fakeroot >/dev/null 2>&1 && ROOTWRAP=fakeroot
 [ "$(id -u)" = 0 ] && ROOTWRAP=""
 [ -n "$ROOTWRAP" ] || [ "$(id -u)" = 0 ] || { echo "need fakeroot or unshare -r (files must be owned by root)" >&2; exit 1; }
-$ROOTWRAP "$APK" mkpkg \
+set -- \
 	--info "name:$NAME" \
 	--info "version:$VERSION" \
 	--info "description:Per-connection load balancing of LAN traffic across the WAN and extra uplinks (phone USB tethering), with health checks and auto weights" \
@@ -59,4 +60,6 @@ $ROOTWRAP "$APK" mkpkg \
 	--script "pre-deinstall:$S/pre-deinstall" \
 	--files "$R" \
 	--output "dist/$NAME-$VERSION.apk"
+[ -n "$SIGN_KEY" ] && set -- --sign-key "$SIGN_KEY" "$@"
+$ROOTWRAP "$APK" mkpkg "$@"
 echo "dist/$NAME-$VERSION.apk"
