@@ -70,6 +70,9 @@ config global 'global'
 	# when the main WAN has no internet, the router's own DNS/NTP queries
 	# go out a healthy extra link
 	option router_failover '1'
+	# also fail over router-originated HTTPS/HTTP3 (TCP/UDP 443), including
+	# DoH. Opt-in: this affects all router HTTPS, not only DNS resolvers.
+	option router_failover_https '0'
 	# netdev drivers treated as phone tethering (hotplug binds them to links)
 	list driver 'rndis_host'
 	list driver 'cdc_ether'

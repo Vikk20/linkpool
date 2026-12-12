@@ -102,6 +102,13 @@ IPv4 and IPv6.
 - **WAN failure.** With the main WAN down or without internet, every new
   connection goes to the healthy links, and the router's own DNS/NTP
   queries (`router_failover`, IPv4 and IPv6) are routed out a healthy link.
+  For DoH resolvers running on the router, enable
+  `option router_failover_https '1'`. This additionally fails over locally
+  originated TCP/UDP port 443 (HTTPS/HTTP3) when that address family's main
+  WAN has no Internet and a healthy backup exists. It is disabled by default
+  because it covers **all router HTTPS traffic**, not only DNS. Specific
+  local/LAN/VPN routes are preserved; forwarded LAN connections keep their
+  existing per-connection policy.
   The tether interfaces are created with `peerdns 0`, so the phone
   carrier's resolvers never become dnsmasq upstreams; for DNS to keep
   working with the WAN down, use upstream resolvers that answer from any
@@ -201,6 +208,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 | min_step / hold_time | 15 / 180 | auto weights: smallest change (points), shortest time between changes (s) |
 | exclude_host / exclude_dest / exclude_domain | – | always on the main WAN |
 | router_failover | 1 | router DNS/NTP via an extra link while the WAN has no internet |
+| router_failover_https | 0 | also fail over router-originated TCP/UDP 443 (including DoH/HTTP3); requires `router_failover`; affects all router HTTPS |
 | driver | rndis_host cdc_ether cdc_ncm ipheth | netdev drivers treated as tethering |
 | max_links | 3 | |
 

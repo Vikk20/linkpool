@@ -125,6 +125,7 @@ function load_cfg() {
 		exclude_domain: as_list(g.exclude_domain),
 		host: map(as_list(g.host), lc),
 		router_failover: g.router_failover != '0',
+		router_failover_https: g.router_failover_https == '1',
 	};
 
 	let old = {};
@@ -421,14 +422,18 @@ function want_rules(fam) {
 			push(r, `priority ${PRIO_SRC} from ${a} lookup ${l.table}`);
 		}
 	}
-	// main WAN without internet: the router's own DNS/NTP out a healthy link,
+	// main WAN without internet: the router's own DNS/NTP (and optional HTTPS) out a healthy link,
 	// preserving specific LAN/VPN routes in main via suppress_prefixlength 0
 	if (G.router_failover && G.enabled && links[0]['h' + fam].state == 'down') {
+		let ports = [ 'udp dport 53', 'tcp dport 53', 'udp dport 123' ];
+		// DoH can use HTTP/2 over TCP or HTTP/3 over UDP. This also covers
+		// other locally originated HTTPS traffic, so it is explicitly opt-in.
+		if (G.router_failover_https) push(ports, 'tcp dport 443', 'udp dport 443');
 		for (let l in links)
 			if (!l.main && ok[l.name] && l['h' + fam].state == 'up') {
-				for (let p in [ 'udp dport 53', 'tcp dport 53', 'udp dport 123' ])
+				for (let p in ports)
 					push(r, `priority ${PRIO_DNS_LOCAL} iif lo ipproto ${p} lookup main suppress_prefixlength 0`);
-				for (let p in [ 'udp dport 53', 'tcp dport 53', 'udp dport 123' ])
+				for (let p in ports)
 					push(r, `priority ${PRIO_DNS} iif lo ipproto ${p} lookup ${l.table}`);
 				break;
 			}
@@ -1442,7 +1447,7 @@ if (getenv('LINKPOOL_TEST'))
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
 		learn_capacity, quality, expand6, parse_v6_pfx, lan_v6_src, lan_src, ip4_int, flows_apply, byte_delta,
 		set_lan4: (n) => { lan4_nets = n; },
-		parse_probe, parse_ethtool_bytes, nft_objects, render,
+		parse_probe, parse_ethtool_bytes, nft_objects, render, want_rules,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
 

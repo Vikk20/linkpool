@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+### Added
+- Opt-in `router_failover_https` to route locally originated TCP/UDP 443 (including DoH/HTTP3) through a healthy backup when the main WAN loses Internet, preserving specific local/VPN routes and address-family isolation.
+
 ## [1.2.8] - 2026-12-02
 
 ### Fixed

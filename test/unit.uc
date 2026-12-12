@@ -222,6 +222,56 @@ ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
 	eq(bad, [], 'every chain is listed after the chains it jumps to');
 }
 
+// 15. Router HTTPS/DoH failover is opt-in, local-only, and per address family.
+{
+	let cfg = { enabled: true, router_failover: true, router_failover_https: true };
+	let wan = { name: 'wan', main: true, h4: { state: 'down' }, h6: { state: 'up' } };
+	let phone = { name: 'tether', main: false, mark: 1 << 24, table: 200, dev: 'usb0',
+		addr4: '192.0.2.2', gw4: '192.0.2.1', addr6: '2001:db8::2', gw6: 'fe80::1',
+		h4: { state: 'up' }, h6: { state: 'up' } };
+	function rules(fam) {
+		set_state(cfg, [ wan, phone ], { '4': null, '6': null });
+		return join('\n', want_rules(fam).r);
+	}
+	let r = rules('4');
+	for (let proto in [ 'tcp', 'udp' ]) {
+		has(r, `priority 5101 iif lo ipproto ${proto} dport 443 lookup main suppress_prefixlength 0`, 'HTTPS preserves specific local/VPN routes');
+		has(r, `priority 5102 iif lo ipproto ${proto} dport 443 lookup 200`, 'HTTPS uses the healthy backup for router traffic');
+	}
+	has(r, 'iif lo ipproto udp dport 53 lookup 200', 'plain DNS failover remains');
+	has(r, 'iif lo ipproto tcp dport 53 lookup 200', 'TCP DNS failover remains');
+	has(r, 'iif lo ipproto udp dport 123 lookup 200', 'NTP failover remains');
+	lacks(rules('6'), 'dport 443', 'healthy IPv6 WAN is not redirected by IPv4 failure');
+
+	wan.h6.state = 'down';
+	has(rules('6'), 'iif lo ipproto tcp dport 443 lookup 200', 'IPv6 DoH uses healthy IPv6 backup');
+	phone.h6.state = 'down';
+	lacks(rules('6'), 'dport 443', 'unhealthy IPv6 backup is not used');
+	has(rules('4'), 'dport 443', 'unhealthy backup IPv6 does not block its healthy IPv4');
+
+	phone.h4.state = 'down';
+	lacks(rules('4'), 'dport 443', 'unhealthy IPv4 backup is not used');
+	phone.h4.state = 'up';
+	phone.gw4 = null;
+	lacks(rules('4'), 'dport 443', 'backup without a gateway is not used');
+	phone.gw4 = '192.0.2.1';
+	wan.h4.state = 'up';
+	lacks(rules('4'), 'dport 443', 'healthy primary has no HTTPS failover rules');
+	wan.h4.state = 'down';
+
+	cfg.enabled = false;
+	lacks(rules('4'), 'dport 443', 'disabled Linkpool does not redirect HTTPS');
+	cfg.enabled = true;
+	cfg.router_failover = false;
+	lacks(rules('4'), 'dport 443', 'disabled router failover does not redirect HTTPS');
+	cfg.router_failover = true;
+	cfg.router_failover_https = false;
+	lacks(rules('4'), 'dport 443', 'HTTPS failover is opt-in');
+	has(rules('4'), 'iif lo ipproto udp dport 53 lookup 200', 'opting out preserves existing DNS failover');
+	delete cfg.router_failover_https;
+	lacks(rules('4'), 'dport 443', 'existing configurations retain legacy behaviour');
+}
+
 if (failures) { warn(`${failures} test(s) failed\n`); die(`${failures} unit test(s) failed`); }
 print('ALL UNIT TESTS PASSED\n');
 return 0;
