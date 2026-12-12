@@ -249,6 +249,37 @@ activity is true if either family is active; the legacy top-level `primary`
 prefers IPv4 when available. **Active means eligible for new connections**;
 existing connections can still carry traffic on a link now shown as standby.
 
+### IPv6 client default-route advertisements
+
+A healthy IPv6 uplink and working NAT6 on the router do not establish that
+LAN clients receive a usable default route. With only a ULA prefix on a LAN,
+odhcpd's default `ra_default=0` can advertise a zero router lifetime even
+while the phone's IPv6 connection works.
+
+For a LAN intended to use NAT6, configure its existing RA server explicitly:
+
+```sh
+uci set dhcp.lan.ra_default='1'
+uci commit dhcp
+/etc/init.d/odhcpd reload
+```
+
+`1` ignores the absence of a public LAN prefix but still checks for an
+upstream default route. `2` also ignores the missing upstream route, so it
+is not the general recommendation for this case. Keep intentionally local-only
+IPv6 or disabled guest RA policies as configured.
+
+`status` exposes per-interface `lan_ipv6` diagnostics (`ra_state`, RA mode,
+`ra_default`, and prefix observations). It reports an actionable warning
+when a healthy IPv6 uplink coexists with a ULA-only RA-server LAN whose
+client default-route advertisement is suppressed. DHCP settings refresh
+with the normal polling cycle after the saved configuration changes.
+
+These checks are **advisory odhcpd configuration diagnostics**, not a capture
+of advertisements or proof of end-to-end client connectivity. Disabled,
+relay/external, inactive and explicitly zero-lifetime RA policies are reported
+without changing them. Verify from a LAN client as well as from the router.
+
 ## CLI
 
 ```

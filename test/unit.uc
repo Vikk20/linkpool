@@ -367,6 +367,52 @@ ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
 	set_lan4([]);
 }
 
+// 19. Healthy router IPv6 does not imply clients receive a default route.
+{
+	set_state({ ...g_base, lan_devices: [ 'br-lan', 'br-guest' ] }, [], { '4': null, '6': null });
+	let lan = { interface: 'lan', l3_device: 'br-lan', up: true,
+		'ipv6-prefix-assignment': [ { address: 'fd50::', mask: 64 } ] };
+	let guest = { interface: 'guest', l3_device: 'br-guest', up: true,
+		'ipv6-prefix-assignment': [ { address: 'fd60::', mask: 64 } ] };
+	let cfg = { '.name': 'lan', interface: 'lan', ra: 'server', ra_default: '0' };
+	let guest_cfg = { '.name': 'guest', interface: 'guest', ra: 'disabled' };
+	let result = lan_ipv6_diagnostics([ lan, guest ], [ cfg, guest_cfg ], true);
+	eq(result[0].ra_state, 'default-route-suppressed', 'ULA-only LAN reproduces missing client route despite healthy IPv6 uplink');
+	has(result[0].warning, 'dhcp.lan.ra_default=1', 'warning provides a scoped NAT6 remedy');
+	eq(result[1].ra_state, 'disabled', 'intentionally disabled guest IPv6 stays disabled');
+	eq(result[1].warning, null, 'disabled guest does not produce a misleading warning');
+	eq(cfg.ra_default, '0', 'diagnostic does not rewrite RA policy');
+	let fixed = { ...cfg, ra_default: '1' };
+	result = lan_ipv6_diagnostics([ lan ], [ fixed ], true);
+	eq(result[0].ra_state, 'configured', 'ra_default=1 resolves the private-prefix configuration issue');
+	eq(result[0].warning, null, 'fixed policy clears advisory');
+	eq(lan_ipv6_diagnostics([ lan ], [ { ...cfg, ra_default: '2' } ], true)[0].warning, null, 'explicit always-advertise policy is not overwritten');
+	eq(lan_ipv6_diagnostics([ lan ], [ fixed ], false)[0].ra_state, 'no-upstream', 'no healthy IPv6 uplink is distinguished from RA configuration');
+	eq(lan_ipv6_diagnostics([ lan ], [ cfg ], false)[0].warning, null, 'no healthy uplink does not trigger NAT6 setup advice');
+	let global = { ...lan, 'ipv6-prefix-assignment': [ { address: '2001:db8:50::', mask: 64 } ] };
+	eq(lan_ipv6_diagnostics([ global ], [ cfg ], true)[0].ra_state, 'configured', 'native public prefix works with default RA policy');
+	let expired = { ...lan, 'ipv6-address': [ { address: '2001:db8:50::1', valid: 0 } ] };
+	eq(lan_ipv6_diagnostics([ expired ], [ cfg ], true)[0].ra_state, 'default-route-suppressed', 'expired global address does not hide the private-prefix issue');
+	let no_prefix = { ...lan, 'ipv6-prefix-assignment': [] };
+	eq(lan_ipv6_diagnostics([ no_prefix ], [ cfg ], true)[0].ra_state, 'no-prefix', 'RA server without client prefix is distinguished');
+	eq(lan_ipv6_diagnostics([ { ...lan, up: false } ], [ cfg ], true)[0].warning, null, 'inactive LAN does not produce a configuration alarm');
+	eq(lan_ipv6_diagnostics([ lan ], [ { ...cfg, ra: 'relay' } ], true)[0].ra_state, 'external', 'external RA relay policy is not treated as local RA server policy');
+	eq(lan_ipv6_diagnostics([ lan ], [ { ...cfg, ra_lifetime: '0' } ], true)[0].ra_state, 'default-route-disabled', 'explicit zero router lifetime is preserved');
+	eq(lan_ipv6_diagnostics([ lan ], [], true)[0].ra_state, 'unmanaged', 'missing odhcpd section is not assumed to be a managed RA server');
+	eq(length(lan_ipv6_diagnostics([ { ...lan, interface: 'vpn', l3_device: 'tun0' } ], [ cfg ], true)), 0, 'unmanaged devices are not diagnosed');
+	let no_interface = { '.name': 'lan', ra: 'server' };
+	eq(lan_ipv6_diagnostics([ lan ], [ no_interface ], true)[0].ra_state, 'default-route-suppressed', 'DHCP section name is the default interface mapping');
+	let wan = { name: 'wan', main: true, up4: true, up6: true,
+		h4: { state: 'up' }, h6: { state: 'up' } };
+	set_state({ ...g_base }, [ wan ], { '4': { primary: 0 }, '6': { primary: 0 } });
+	set_lan_snapshot([ lan ], [ cfg ]);
+	eq(length(status().warnings), 1, 'configuration advisory appears in CLI/API warnings');
+	eq(length(status().warnings), 1, 'repeated status requests do not duplicate warnings');
+	set_lan_snapshot([ lan ], [ fixed ]);
+	eq(length(status().warnings), 0, 'configuration update clears warning without stale state');
+	set_lan_snapshot([], []);
+}
+
 if (failures) { warn(`${failures} test(s) failed\n`); die(`${failures} unit test(s) failed`); }
 print('ALL UNIT TESTS PASSED\n');
 return 0;

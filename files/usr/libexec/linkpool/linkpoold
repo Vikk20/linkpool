@@ -48,6 +48,7 @@ let bus;
 let applied_rules = { '4': null, '6': null };
 let lan_prefixes = [];
 let lan4_nets = [];       // LAN IPv4 subnets [ net, mask ] (flow counting)
+let lan_snapshot = [], lan_dhcp = [], lan_dhcp_fingerprint = null;
 let probing = false, probe_proc = null, probe_wd = null, pmtu_busy = {};
 let last_tick = 0;
 let flows_total = 0, flows_at = 0, flows_proc = null;
@@ -261,8 +262,57 @@ function lan_networks(dump) {
 	return { prefixes: sort(uniq(pfx)), ipv4: n4 };
 }
 
+// Advisory odhcpd configuration checks, separate from uplink reachability.
+// These do not change RA policy or prove that a client received an advert.
+function lan_ipv6_diagnostics(dump, sections, upstream_available) {
+	let result = [];
+	for (let iface in dump) {
+		let dev = iface.l3_device ?? iface.device;
+		if (!(dev in managed_lans())) continue;
+		let cfg = null;
+		for (let section in sections)
+			if (iface.interface in as_list(section.interface ?? section['.name'])) { cfg = section; break; }
+		let prefixes = [ ...(iface['ipv6-prefix-assignment'] ?? []), ...(iface['ipv6-address'] ?? []) ];
+		let live = filter(prefixes, (a) => num(a.valid, 1) > 0);
+		let ula = length(filter(live, (a) => !!match(a.address ?? '', /^f[cd][0-9a-f]{2}:/i))) > 0;
+		let global = length(filter(live, (a) => !!match(a.address ?? '', /^[23][0-9a-f]{3}:/i))) > 0;
+		let mode = cfg ? (cfg.ra ?? 'disabled') : null;
+		let def = int(num(cfg?.ra_default, 0));
+		let state, warning = null;
+		if (!cfg) state = 'unmanaged';
+		else if (mode == 'disabled') state = 'disabled';
+		else if (!(mode in [ 'server', 'hybrid' ])) state = 'external';
+		else if (!iface.up) state = 'inactive';
+		else if (cfg.ra_lifetime != null && num(cfg.ra_lifetime, -1) == 0) state = 'default-route-disabled';
+		else if (!ula && !global) {
+			state = 'no-prefix';
+			if (upstream_available)
+				warning = `${iface.interface}: RA server has no IPv6 LAN prefix/address for clients; configure a LAN prefix if client IPv6 is intended`;
+		} else if (!upstream_available) state = 'no-upstream';
+		else if (ula && !global && def == 0) {
+			state = 'default-route-suppressed';
+			warning = `${iface.interface}: IPv6 uplink is healthy, but ULA-only LAN with ra_default=0 suppresses client default-route adverts; set dhcp.${cfg['.name'] ?? iface.interface}.ra_default=1 if NAT6 Internet access is intended`;
+		} else state = 'configured';
+		push(result, { interface: iface.interface, device: dev, ra_mode: mode, ra_default: def,
+			has_ula_prefix: ula, has_global_prefix: global, ra_state: state, warning });
+	}
+	return result;
+}
+
+function refresh_lan_dhcp() {
+	let st = fs.stat('/etc/config/dhcp');
+	let key = st ? `${st.inode}/${st.mtime}/${st.size}` : 'missing';
+	if (key == lan_dhcp_fingerprint) return;
+	lan_dhcp = [];
+	// Diagnostics must not stop routing if DHCP configuration is unavailable.
+	try { cursor().foreach('dhcp', 'dhcp', (section) => push(lan_dhcp, section)); } catch (e) {}
+	lan_dhcp_fingerprint = key;
+}
+
 function read_ifaces() {
 	let dump = bus.call('network.interface', 'dump')?.interface ?? [];
+	refresh_lan_dhcp();
+	lan_snapshot = filter(dump, (iface) => (iface.l3_device ?? iface.device) in managed_lans());
 	let lan = lan_networks(dump);
 	lan_prefixes = lan.prefixes;
 	lan4_nets = lan.ipv4;
@@ -1384,6 +1434,9 @@ function primary_name(fam) {
 function status() {
 	let out = [];
 	let ap = primary_name('4') ? plan['4'] : plan['6'];
+	let lan_v6 = lan_ipv6_diagnostics(lan_snapshot, lan_dhcp,
+		length(filter(links, (l) => l.h6?.state == 'up')) > 0);
+	let status_warnings = uniq([ ...warnings, ...map(filter(lan_v6, (l) => l.warning != null), (l) => l.warning) ]);
 	let tot_rx = 0, tot_tx = 0;
 	let any_busy = !!(plan['4']?.busy || plan['6']?.busy);
 	for (let i = 0; i < length(links); i++) {
@@ -1424,7 +1477,7 @@ function status() {
 	}
 	return {
 		enabled: G.enabled, scope: G.scope, hosts: G.host, balance: G.balance,
-		lan_devices: managed_lans(),
+		lan_devices: managed_lans(), lan_ipv6: lan_v6,
 		weight_mode: G.weight_mode, interval: G.interval, bulk_conns: G.bulk_conns,
 		spill_idle: G.spill_idle,
 		primary: primary_name('4') ?? primary_name('6'),
@@ -1440,7 +1493,7 @@ function status() {
 		learned_upload: length(keys(learned_up)),
 		active: length(filter(out, (x) => !x.main && x.active)) > 0,
 		rx_bps: tot_rx, tx_bps: tot_tx, flows_total,
-		links: out, events, warnings
+		links: out, events, warnings: status_warnings
 	};
 }
 
@@ -1502,7 +1555,8 @@ if (getenv('LINKPOOL_TEST'))
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
 		learn_capacity, quality, expand6, parse_v6_pfx, lan_v6_src, lan_src, ip4_int, flows_apply, byte_delta,
 		set_lan4: (n) => { lan4_nets = n; },
-		parse_probe, parse_ethtool_bytes, nft_objects, render, want_rules, router_backup, health_update, status, managed_lans, lan_networks,
+		set_lan_snapshot: (dump, sections) => { lan_snapshot = dump; lan_dhcp = sections; },
+		parse_probe, parse_ethtool_bytes, nft_objects, render, want_rules, router_backup, health_update, status, managed_lans, lan_networks, lan_ipv6_diagnostics, refresh_lan_dhcp,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
 

@@ -35,6 +35,8 @@ function print_status(s) {
 		print('\n');
 		if (l.addr4 || l.addr6) printf('         %s %s\n', l.addr4 ?? '', l.addr6 ?? '');
 	}
+	for (let l in (s.lan_ipv6 ?? []))
+		printf('LAN %-8s IPv6 RA config: %s (mode %s, ra_default %d)\n', l.interface, l.ra_state, l.ra_mode ?? 'unmanaged', l.ra_default);
 }
 
 function done(r) {

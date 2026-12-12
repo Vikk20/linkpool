@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file.
 - Aggregate interface traffic can no longer hide one address family's failures on a dual-stack link. Retain the traffic-alive safeguard on single-stack links.
 - Report IPv4/IPv6 primaries, activity and roles independently, and aggregate link activity across both families.
 ### Added
+- Advisory per-LAN IPv6 RA configuration diagnostics and warnings for ULA-only NAT6 LANs whose default-route advertisements are suppressed. Includes CLI/API visibility and documentation without rewriting operator RA policy.
 - `lan_devices` supports multiple LAN/guest bridges, including their subnet/prefix accounting, with legacy `lan_device` compatibility. Firewall isolation is unchanged.
 
 ## [1.2.8] - 2026-12-02
