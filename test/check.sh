@@ -14,6 +14,7 @@ files/usr/libexec/linkpool/flows
 files/usr/libexec/linkpool/fw4-include.sh
 build-apk.sh
 test/fake-phone.sh
+test/router-routing.sh
 test/check.sh
 "
 

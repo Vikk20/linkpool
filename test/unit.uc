@@ -222,54 +222,149 @@ ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
 	eq(bad, [], 'every chain is listed after the chains it jumps to');
 }
 
-// 15. Router HTTPS/DoH failover is opt-in, local-only, and per address family.
+// 15. All router applications fail over after initial routing, per family.
 {
-	let cfg = { enabled: true, router_failover: true, router_failover_https: true };
-	let wan = { name: 'wan', main: true, h4: { state: 'down' }, h6: { state: 'up' } };
+	let cfg = { ...g_base, router_failover: true,
+		probe4: [ '1.1.1.1' ], probe6: [ '2606:4700:4700::1111' ] };
+	let wan = { name: 'wan', main: true, dev: 'eth1', dev6: 'pppoe6',
+		addr4: '198.51.100.2', addr6: '2001:db8:1::2',
+		h4: { state: 'down' }, h6: { state: 'up' } };
 	let phone = { name: 'tether', main: false, mark: 1 << 24, table: 200, dev: 'usb0',
 		addr4: '192.0.2.2', gw4: '192.0.2.1', addr6: '2001:db8::2', gw6: 'fe80::1',
-		h4: { state: 'up' }, h6: { state: 'up' } };
-	function rules(fam) {
-		set_state(cfg, [ wan, phone ], { '4': null, '6': null });
-		return join('\n', want_rules(fam).r);
+		mtu4: 1400, mtu6: 1400, h4: { state: 'up' }, h6: { state: 'up' } };
+	function objects(extra) {
+		set_state(cfg, [ wan, phone, ...(extra ?? []) ], { '4': null, '6': null });
+		let out = {};
+		for (let o in nft_objects()) out[o.name] = o;
+		return out;
 	}
-	let r = rules('4');
-	for (let proto in [ 'tcp', 'udp' ]) {
-		has(r, `priority 5101 iif lo ipproto ${proto} dport 443 lookup main suppress_prefixlength 0`, 'HTTPS preserves specific local/VPN routes');
-		has(r, `priority 5102 iif lo ipproto ${proto} dport 443 lookup 200`, 'HTTPS uses the healthy backup for router traffic');
-	}
-	has(r, 'iif lo ipproto udp dport 53 lookup 200', 'plain DNS failover remains');
-	has(r, 'iif lo ipproto tcp dport 53 lookup 200', 'TCP DNS failover remains');
-	has(r, 'iif lo ipproto udp dport 123 lookup 200', 'NTP failover remains');
-	lacks(rules('6'), 'dport 443', 'healthy IPv6 WAN is not redirected by IPv4 failure');
+	let o = objects(), rule4 = 'oifname "eth1" meta nfproto ipv4 meta mark set meta mark | 0x01000000';
+	has(o.lp_output.rules, rule4, 'all applications headed for failed WAN get a backup mark');
+	lacks(o.lp_output.rules, 'dport', 'DoH, DoT and arbitrary application ports are included');
+	has(o.lp_output.decl, 'type route hook output priority mangle + 1', 'policy acts after the initial routing choice');
+	has(o.lp_output.rules, 'meta mark & 0x00ffffff != 0 return', 'already-steered VPN/PBR traffic is not overridden');
+	has(o.lp_output.rules, 'ct mark & 0x0f000000 != 0 goto lp_restore', 'established backup connections retain their path');
+	has(o.lp_output.rules, 'ip daddr { 1.1.1.1 } icmp type echo-request return', 'health probes do not succeed through the backup');
+	lacks(o.lp_output.rules, 'meta nfproto ipv6 meta mark', 'healthy IPv6 WAN is not redirected by IPv4 failure');
+	has(o.lp_router_mark.rules, 'oifname "usb0"', 'remember a router mark only on actual backup egress');
+	has(o.lp_mss_output.rules, 'maxseg size set 1360', 'router TCP uses the discovered backup MTU');
+	has(o.lp_mss_output.decl, 'hook postrouting', 'MSS clamp follows output rerouting');
+	has(o.lp_mss_input.rules, 'iifname "usb0"', 'return SYN/ACK packets are clamped for local TCP sockets');
+	let rules = join('\n', want_rules('4').r);
+	has(rules, 'lookup main suppress_prefixlength 0', 'specific main routes precede marked backup routing');
+	has(rules, 'priority 5103 iif lo oif usb0 lookup 200', 'explicit backup device bindings keep their own table');
+	lacks(rules, 'dport', 'no early port catch-all IP rules bypass a VPN routing table');
 
 	wan.h6.state = 'down';
-	has(rules('6'), 'iif lo ipproto tcp dport 443 lookup 200', 'IPv6 DoH uses healthy IPv6 backup');
+	has(objects().lp_output.rules, 'oifname "pppoe6" meta nfproto ipv6 meta mark', 'IPv6 uses its own failed-WAN device');
 	phone.h6.state = 'down';
-	lacks(rules('6'), 'dport 443', 'unhealthy IPv6 backup is not used');
-	has(rules('4'), 'dport 443', 'unhealthy backup IPv6 does not block its healthy IPv4');
-
+	lacks(objects().lp_output.rules, 'meta nfproto ipv6 meta mark', 'unhealthy IPv6 backup is not used');
+	has(objects().lp_output.rules, rule4, 'unhealthy IPv6 does not block backup IPv4');
 	phone.h4.state = 'down';
-	lacks(rules('4'), 'dport 443', 'unhealthy IPv4 backup is not used');
+	lacks(objects().lp_output.rules, 'meta nfproto ipv4 meta mark', 'unhealthy IPv4 backup is not used');
+	let phone2 = { ...phone, name: 'tether2', mark: 2 << 24, table: 201, dev: 'usb1',
+		addr4: '203.0.113.2', gw4: '203.0.113.1', h4: { state: 'up' } };
+	has(objects([ phone2 ]).lp_output.rules, 'meta mark set meta mark | 0x02000000', 'select a healthy backup, not the first configured one');
+	has(join('\n', want_rules('4').r), 'iif lo oif usb0 lookup 200', 'failed backup probes remain on their own link');
 	phone.h4.state = 'up';
 	phone.gw4 = null;
-	lacks(rules('4'), 'dport 443', 'backup without a gateway is not used');
+	lacks(objects().lp_output.rules, 'meta nfproto ipv4 meta mark', 'backup without a gateway is not used');
 	phone.gw4 = '192.0.2.1';
 	wan.h4.state = 'up';
-	lacks(rules('4'), 'dport 443', 'healthy primary has no HTTPS failover rules');
+	lacks(objects().lp_output.rules, 'meta nfproto ipv4 meta mark', 'healthy WAN is not redirected');
 	wan.h4.state = 'down';
-
 	cfg.enabled = false;
-	lacks(rules('4'), 'dport 443', 'disabled Linkpool does not redirect HTTPS');
+	lacks(objects().lp_output.rules, 'meta nfproto ipv4 meta mark', 'disabled Linkpool does not add router failover');
 	cfg.enabled = true;
 	cfg.router_failover = false;
-	lacks(rules('4'), 'dport 443', 'disabled router failover does not redirect HTTPS');
-	cfg.router_failover = true;
-	cfg.router_failover_https = false;
-	lacks(rules('4'), 'dport 443', 'HTTPS failover is opt-in');
-	has(rules('4'), 'iif lo ipproto udp dport 53 lookup 200', 'opting out preserves existing DNS failover');
-	delete cfg.router_failover_https;
-	lacks(rules('4'), 'dport 443', 'existing configurations retain legacy behaviour');
+	lacks(objects().lp_output.rules, 'meta nfproto ipv4 meta mark', 'router failover master switch is respected');
+}
+
+// 16. Aggregate traffic cannot mask the other address family's failures.
+{
+	let cfg = { alive_kbps: 1000, fail_count: 2, ok_count: 2,
+		rtt_bad: 400, rtt_load: 40, loss_bad: 20 };
+	function health(available) {
+		return { avail: available, state: available ? 'up' : 'down', fails: 0, oks: 0,
+			last: 1, rtt: 10, base: 10, loss: 0, factor: 1.0, factor_s: 1.0 };
+	}
+	let good = { sent: 3, recv: 3, rtt: 10 }, bad = { sent: 3, recv: 0, rtt: null };
+	for (let broken in [ '4', '6' ]) {
+		let link = { name: 'test', rx_bps: 2000000, tx_bps: 10000, rx_avg: 2,
+			tx_avg: 0.01, cap_dn: 100, cap_up: 100, h4: health(true), h6: health(true) };
+		let samples = { 'test/4': good, 'test/6': good };
+		samples['test/' + broken] = bad;
+		set_state(cfg, [ link ], { '4': null, '6': null });
+		health_update(samples);
+		eq(link['h' + broken].fails, 1, `IPv${broken} failure counts despite aggregate traffic`);
+		eq(link['h' + broken].loss, 40.0, `IPv${broken} loss is not hidden by the other family`);
+	}
+	let link = { name: 'test', rx_bps: 2000000, tx_bps: 10000,
+		rx_avg: 2, tx_avg: 0.01, cap_dn: 100, cap_up: 100, h4: health(true), h6: health(false) };
+	set_state(cfg, [ link ], { '4': null, '6': null });
+	health_update({ 'test/4': bad });
+	eq(link.h4.fails, 0, 'single-stack traffic-alive safeguard remains available');
+	eq(link.h4.loss, 0.0, 'single-stack ICMP rate limiting does not imply packet loss');
+}
+
+// 17. Status exposes both plans and aggregates activity across families.
+{
+	let cfg = { enabled: true, balance: 'auto', spill_idle: false, lan_devices: [ 'br-lan', 'br-guest' ] };
+	let up = { state: 'up', avail: true }, down = { state: 'down', avail: false };
+	let wan = { name: 'wan', main: true, up4: true, up6: false, h4: up, h6: down, wd4: 10, wu4: 10, wd6: 0, wu6: 0 };
+	let phone = { name: 'tether', main: false, up4: true, up6: true, h4: up, h6: up, wd4: 10, wu4: 10, wd6: 20, wu6: 20 };
+	let plans = { '4': { primary: 0, busy: false }, '6': { primary: 1, busy: false } };
+	set_state(cfg, [ wan, phone ], plans);
+	let s = status();
+	eq(s.primary4, 'wan', 'IPv4 primary is WAN');
+	eq(s.primary6, 'tether', 'IPv6 primary is phone');
+	eq(s.primary, 'wan', 'legacy summary prefers a healthy IPv4 primary');
+	ok(s.links[1].active && s.links[1].active6 && !s.links[1].active4, 'IPv6 primary phone is active even without IPv4 overflow');
+	eq(s.links[1].role4, 'standby', 'phone can be IPv4 standby');
+	eq(s.links[1].role6, 'primary', 'phone is accurately reported as IPv6 primary');
+	eq(s.links[1].role, 'primary', 'aggregate role includes IPv6 primary');
+	ok(s.active, 'aggregate extra-link activity includes IPv6');
+	eq(s.lan_devices, [ 'br-lan', 'br-guest' ], 'status reports every managed LAN');
+	phone.h6 = down;
+	set_state(cfg, [ wan, phone ], plans);
+	s = status();
+	eq(s.primary6, null, 'unhealthy selected link is not reported as a usable primary');
+	phone.h6 = { state: 'down', avail: true };
+	set_state(cfg, [ wan, phone ], plans);
+	eq(status().links[1].state, 'degraded', 'one broken available family is visible in aggregate status');
+	ok(!s.links[1].active && !s.active, 'inactive extra link is not falsely active');
+	cfg.enabled = false;
+	phone.h6 = up;
+	set_state(cfg, [ wan, phone ], plans);
+	ok(!status().links[1].active, 'disabled balancing does not mark backup eligible');
+}
+
+// 18. Multiple LANs participate in routing and flow subnet accounting.
+{
+	eq(managed_lans({}), [ 'br-lan' ], 'legacy default is retained');
+	eq(managed_lans({ lan_device: 'br-iot' }), [ 'br-iot' ], 'legacy single device is supported');
+	eq(managed_lans({ lan_devices: [ 'br-lan', 'br-guest', 'br-lan' ] }), [ 'br-lan', 'br-guest' ], 'deduplicate managed devices');
+	eq(managed_lans({ lan_devices: [ 'br-lan', 'bad/name' ] }), [ 'br-lan' ], 'reject invalid device names');
+	let cfg = { ...g_base, lan_devices: [ 'br-lan', 'br-guest' ] };
+	set_state(cfg, [ l_wan, l_tet ], { '4': null, '6': null });
+	let obj = {};
+	for (let o in nft_objects()) obj[o.name] = o.rules;
+	has(obj.lp_pre, 'iifname != { "br-lan", "br-guest" } return', 'both bridges enter connection policy');
+	let networks = lan_networks([
+		{ interface: 'lan', l3_device: 'br-lan', 'ipv4-address': [ { address: '192.168.50.1', mask: 24 } ],
+			'ipv6-prefix-assignment': [ { address: 'fd50::', mask: 64 } ] },
+		{ interface: 'guest', l3_device: 'br-guest', 'ipv4-address': [ { address: '192.168.60.1', mask: 24 } ],
+			'ipv6-prefix-assignment': [ { address: 'fd60::', mask: 64 } ] },
+		{ interface: 'vpn', l3_device: 'tun0', 'ipv4-address': [ { address: '10.8.0.1', mask: 24 } ],
+			'ipv6-prefix-assignment': [ { address: 'fd80::', mask: 64 } ] }
+	]);
+	set_lan4(networks.ipv4);
+	ok(lan_src('192.168.50.10', {}), 'main LAN flows counted');
+	ok(lan_src('192.168.60.10', {}), 'guest LAN flows counted');
+	ok(!lan_src('10.8.0.10', {}), 'unmanaged VPN clients are not counted');
+	ok('fd50::/64' in networks.prefixes && 'fd60::/64' in networks.prefixes, 'both LAN IPv6 prefixes protected');
+	ok(!('fd80::/64' in networks.prefixes), 'unmanaged prefix assignments are not mistaken for LANs');
+	set_lan4([]);
 }
 
 if (failures) { warn(`${failures} test(s) failed\n`); die(`${failures} unit test(s) failed`); }

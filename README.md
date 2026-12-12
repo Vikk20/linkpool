@@ -80,9 +80,9 @@ IPv4 and IPv6.
 - **Routing.** Per link: table `199+N` with the link's default route;
   `ip rule` 5099 (`suppress_prefixlength 0`, so LAN/local and other
   specific routes still win), 5100 (`fwmark N<<24/0x0f000000 lookup
-  199+N`), 5101/5102 (`router_failover` for DNS/NTP, preserving specific
-  LAN/VPN routes in `main`), 5103 (`from <link address> oif <dev>` when
-  two links share an IP), 5104 (`from <link address>`). Rules are removed
+  199+N`), 5103 (explicit local device bindings), and 5104 (`from <link
+  address>`). Router failover uses an output route chain after initial
+  routing, rather than early catch-all IP rules. Rules are removed
   when the link goes down.
 - **NAT / MTU.** IPv4 and IPv6 are masqueraded out each extra link (a phone
   hands out one IPv6 /64 and no prefix delegation). TCP MSS is clamped
@@ -93,26 +93,25 @@ IPv4 and IPv6.
   keeps offloading.
 - **Health.** Every `interval` s, 3 pings per link and family through the
   link (rotating targets; a second target when the first gives nothing).
-  `fail_count` (4) bad rounds in a row = down (no new connections, IPv4
-  and IPv6 separately); `ok_count` good rounds = up. A link that is
-  receiving real traffic (`alive_kbps`, 1 Mbit/s) is never failed by its
-  pings (ICMP rate limits or loss under load): its failed rounds don't
-  count. A broken family on a busy link is then only detected once its
-  traffic stops.
-- **WAN failure.** With the main WAN down or without internet, every new
-  connection goes to the healthy links, and the router's own DNS/NTP
-  queries (`router_failover`, IPv4 and IPv6) are routed out a healthy link.
-  For DoH resolvers running on the router, enable
-  `option router_failover_https '1'`. This additionally fails over locally
-  originated TCP/UDP port 443 (HTTPS/HTTP3) when that address family's main
-  WAN has no Internet and a healthy backup exists. It is disabled by default
-  because it covers **all router HTTPS traffic**, not only DNS. Specific
-  local/LAN/VPN routes are preserved; forwarded LAN connections keep their
-  existing per-connection policy.
-  The tether interfaces are created with `peerdns 0`, so the phone
-  carrier's resolvers never become dnsmasq upstreams; for DNS to keep
-  working with the WAN down, use upstream resolvers that answer from any
-  network (e.g. public DNS), not only the ISP's.
+  `fail_count` bad rounds mark that family down; `ok_count` good rounds
+  restore it. On **single-stack** links, aggregate traffic above `alive_kbps`
+  can suppress ICMP rate-limit failures. On **dual-stack** links, IPv4 and
+  IPv6 rely on their independent probes: mixed interface counters cannot
+  establish which family is actually working.
+- **WAN failure.** With the main WAN down or without Internet, new LAN
+  connections use healthy links. The default `router_failover '1'` also
+  covers router-originated Internet traffic, including DoH, DoT, HTTPS and
+  other applications; there is no separate HTTPS opt-in or port list.
+  Output routing only marks new connections already headed for the failed
+  WAN. VPN-selected interfaces and existing policy marks are not overridden,
+  and specific local/LAN/VPN routes in `main` keep precedence. Explicit
+  device bindings and health probes stay on their own uplinks. Backup
+  connection marks are remembered only when packets actually exit that
+  backup, and established connections retain their path on recovery.
+  Router TCP SYN packets use the backup's discovered MSS limit too.
+  Disable `router_failover` to leave router-originated connections alone.
+  The tether interfaces use `peerdns 0`; configure public upstream DNS
+  resolvers (or working DoH/DoT proxies), rather than ISP-only resolvers.
 - **Phones.** A hotplug script binds a new netdev whose driver is in
   `driver` (rndis_host, cdc_ether, cdc_ncm, ipheth) to the first link whose
   device is gone, or creates a new link (`tetherN`, up to `max_links`) with
@@ -122,7 +121,7 @@ IPv4 and IPv6.
 Logging: state changes at notice level, routine weight/learning moves at
 debug.
 
-Never balanced: traffic not from `lan_device`, the router's own traffic,
+Never balanced: traffic not from the configured `lan_devices`, the router's own traffic,
 inbound/port-forwarded connections, destinations that are local, private,
 CGNAT/Tailscale (100.64/10, fd7a:115c:a1e0::/48), ULA, link-local,
 multicast, the LAN's own IPv6 prefixes, connections already marked by
@@ -182,6 +181,16 @@ unit tests locally (using `alpine:edge` or any host with `ucode` + `shellcheck`)
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
+Optional packet-level tests on a Linux system with root, network namespaces,
+`ip`, `nft`, `ucode`, `ping`, `wget` and `nslookup`:
+
+```sh
+sh test/router-routing.sh
+```
+
+These create isolated interfaces and firewall tables inside a temporary network
+namespace. They do not replace the running daemon or change host routing.
+
 ## Configuration (`/etc/config/linkpool`)
 
 `config global 'global'`
@@ -190,7 +199,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 |---|---|---|
 | enabled | 1 | 0 = no new connections to extra links (existing ones finish) |
 | scope | lan | `lan` (every device) or `hosts` (MACs in `list host`) |
-| lan_device | br-lan | |
+| lan_devices | br-lan | UCI list of managed LAN/guest bridges; legacy `lan_device` remains a fallback |
 | balance | auto | `auto` (primary + overflow), `dest`, `conn`, `host` |
 | primary | – | link name; default the main WAN |
 | overflow_at | 80 | % of the primary's capacity (or bufferbloat) at which overflow starts in that direction |
@@ -200,15 +209,14 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 | weight_mode | auto | `auto` or `fixed` |
 | interval | 10 | seconds between health rounds |
 | fail_count / ok_count | 4 / 2 | rounds to go down / up |
-| alive_kbps | 1000 | receive rate that counts as alive regardless of pings (0 = off) |
+| alive_kbps | 1000 | single-stack receive rate that overrides failed pings; dual-stack families use independent probes (0 = off) |
 | rtt_bad / loss_bad | 400 / 20 | ms / % where a link's share starts to shrink |
 | probe4 / probe6 | 1.1.1.1 8.8.8.8 / 2606:4700:4700::1111 2001:4860:4860::8888 | ping targets (lists) |
 | bulk_domain | googleapis.com … | spread from the first connection (needs `dnsmasq-full`; otherwise ignored, with a warning in `status`) |
 | bulk_conns | 4 | spread a device's connections to one destination network beyond this many (0 = off) |
 | min_step / hold_time | 15 / 180 | auto weights: smallest change (points), shortest time between changes (s) |
 | exclude_host / exclude_dest / exclude_domain | – | always on the main WAN |
-| router_failover | 1 | router DNS/NTP via an extra link while the WAN has no internet |
-| router_failover_https | 0 | also fail over router-originated TCP/UDP 443 (including DoH/HTTP3); requires `router_failover`; affects all router HTTPS |
+| router_failover | 1 | fail over new router-originated Internet connections after initial routing; includes DoH/DoT and other protocols |
 | driver | rndis_host cdc_ether cdc_ncm ipheth | netdev drivers treated as tethering |
 | max_links | 3 | |
 
@@ -220,6 +228,26 @@ estimates), `weight`, `min_weight`.
 `config link '<name>'`: `index` (1–15: mark bit and table 199+index),
 `iface4`, `iface6`, `label`, `capacity`, `capacity_up`, `weight`, `max_weight`,
 `mtu` (`auto` or a number), `mtu_default`, `auto_bind`, `enabled`.
+
+### Multiple LANs and status
+
+To include a guest bridge in the existing connection policy:
+
+```uci
+config global 'global'
+        list lan_devices 'br-lan'
+        list lan_devices 'br-guest'
+```
+
+This does not create guest networks or change their firewall isolation.
+IPv4 subnet and IPv6 prefix accounting includes all managed interfaces.
+
+Status exposes `primary4`/`primary6` independently, plus each link's
+`active4`/`active6`, `primary4`/`primary6` and `role4`/`role6`. A usable primary
+is `null` when that family has no healthy selected link. Aggregate link
+activity is true if either family is active; the legacy top-level `primary`
+prefers IPv4 when available. **Active means eligible for new connections**;
+existing connections can still carry traffic on a link now shown as standby.
 
 ## CLI
 

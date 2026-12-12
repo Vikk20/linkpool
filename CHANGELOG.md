@@ -3,8 +3,12 @@
 All notable changes to this project are documented in this file.
 
 ## [Unreleased]
+### Fixed
+- Router-originated Internet connections, including DoH/DoT and arbitrary application ports, fail over by default after initial routing. Preserve VPN egress, policy marks, specific main routes and device-bound probes; remember only actual backup egress and clamp router TCP MSS.
+- Aggregate interface traffic can no longer hide one address family's failures on a dual-stack link. Retain the traffic-alive safeguard on single-stack links.
+- Report IPv4/IPv6 primaries, activity and roles independently, and aggregate link activity across both families.
 ### Added
-- Opt-in `router_failover_https` to route locally originated TCP/UDP 443 (including DoH/HTTP3) through a healthy backup when the main WAN loses Internet, preserving specific local/VPN routes and address-family isolation.
+- `lan_devices` supports multiple LAN/guest bridges, including their subnet/prefix accounting, with legacy `lan_device` compatibility. Firewall isolation is unchanged.
 
 ## [1.2.8] - 2026-12-02
 

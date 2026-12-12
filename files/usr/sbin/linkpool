@@ -20,7 +20,7 @@ function print_status(s) {
 	let util_txt = `${s.primary_util_dn ?? s.primary_util ?? 0}%/${s.primary_util_up ?? 0}%`;
 	printf('linkpool %s, scope %s%s, balance %s%s, weights %s, %d flows tracked\n',
 		s.enabled ? 'ON' : 'OFF', s.scope,
-		s.scope == 'hosts' ? ` (${join(' ', s.hosts)})` : '', s.balance,
+		s.scope == 'hosts' ? ` (${join(' ', s.hosts)})` : ` (${join(' ', s.lan_devices ?? [ 'br-lan' ])})`, s.balance,
 		s.balance == 'auto' ? ` (primary ${s.primary}${busy_dir ? `, ${busy_dir}` : ''}, ${util_txt})` : '',
 		s.weight_mode, s.flows_total);
 	for (let w in (s.warnings ?? [])) printf('warning: %s\n', w);
@@ -29,6 +29,7 @@ function print_status(s) {
 		let wu = l.up4 ? (l.weight_up4 ?? 0) : (l.weight_up6 ?? 0);
 		printf('%-8s %-8s %-11s %-8s dn %3d%% up %3d%%  cap %d/%d  rx %-11s tx %-11s flows %-5d', l.name, l.device ?? '-', l.state,
 			l.role ?? '', wd, wu, l.capacity_est ?? 0, l.capacity_up_est ?? 0, rate(l.rx_bps), rate(l.tx_bps), l.flows);
+		printf(' role4/6 %s/%s', l.role4 ?? '-', l.role6 ?? '-');
 		printf(' rtt %s/%s ms', l.health4.rtt ?? '-', l.health6.rtt ?? '-');
 		if (!l.main) printf(' mtu %s/%s', l.mtu4 ?? '-', l.mtu6 ?? '-');
 		print('\n');
