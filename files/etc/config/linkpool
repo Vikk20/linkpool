@@ -5,7 +5,8 @@ config global 'global'
 	option enabled '1'
 	# lan = every device on lan_device; hosts = only the MACs in 'host'
 	option scope 'lan'
-	option lan_device 'br-lan'
+	# Additional LAN/guest bridges can be listed here; firewall isolation is unchanged.
+	list lan_devices 'br-lan'
 	# how a new connection picks a link:
 	#   auto = primary first + overflow (default): new connections use the
 	#          primary link (the main WAN while healthy; or 'option primary');
@@ -67,8 +68,8 @@ config global 'global'
 	#list exclude_dest '203.0.113.0/24'
 	#list exclude_domain 'mybank.example'
 	# scope 'hosts': the devices that are balanced
-	# when the main WAN has no internet, the router's own DNS/NTP queries
-	# go out a healthy extra link
+	# when the main WAN has no internet, unbound router-originated Internet
+	# traffic (including DoH/DoT) goes out a healthy extra link
 	option router_failover '1'
 	# netdev drivers treated as phone tethering (hotplug binds them to links)
 	list driver 'rndis_host'

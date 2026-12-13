@@ -31,9 +31,10 @@ const NFT_INC = RUN + '/fw4.nft';
 const LIBEXEC = '/usr/libexec/linkpool';
 const MASK = 0x0f000000;
 const FAMS = [ '4', '6' ];
+// Keep old DNS-only failover priorities in cleanup for upgrades.
 const PRIOS = [ 5099, 5100, 5101, 5102, 5103, 5104 ];
 const BUCKETS = 20;
-const PRIO_SUPPRESS = 5099, PRIO_MARK = 5100, PRIO_DNS_LOCAL = 5101, PRIO_DNS = 5102, PRIO_SRC_OIF = 5103, PRIO_SRC = 5104;
+const PRIO_SUPPRESS = 5099, PRIO_MARK = 5100, PRIO_SRC_OIF = 5103, PRIO_SRC = 5104;
 const SKIP4 = [ '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
 	'172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4' ];
 const SKIP6 = [ '::/128', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8', 'fd7a:115c:a1e0::/48' ];
@@ -47,6 +48,7 @@ let bus;
 let applied_rules = { '4': null, '6': null };
 let lan_prefixes = [];
 let lan4_nets = [];       // LAN IPv4 subnets [ net, mask ] (flow counting)
+let lan_snapshot = [], lan_dhcp = [], lan_dhcp_fingerprint = null;
 let probing = false, probe_proc = null, probe_wd = null, pmtu_busy = {};
 let last_tick = 0;
 let flows_total = 0, flows_at = 0, flows_proc = null;
@@ -92,6 +94,13 @@ function clamp(x, lo, hi) { return x < lo ? lo : x > hi ? hi : x; }
 
 /* ------------------------------------------------------------ config */
 
+// Accept the old single-device option as well as a UCI list of devices.
+function managed_lans(g) {
+	let devices = uniq(filter(as_list((g ?? G).lan_devices ?? (g ?? G).lan_device ?? 'br-lan'),
+		(d) => type(d) == 'string' && length(d) <= 15 && match(d, /^[a-zA-Z0-9_.:@-]+$/)));
+	return length(devices) ? devices : [ 'br-lan' ];
+}
+
 function new_health() { return { state: 'unknown', fails: 0, oks: 0, rtt: null, base: null, loss: 0, avail: false, last: null }; }
 
 function load_cfg() {
@@ -100,7 +109,7 @@ function load_cfg() {
 	G = {
 		enabled: g.enabled != '0',
 		scope: g.scope == 'hosts' ? 'hosts' : 'lan',
-		lan_device: g.lan_device ?? 'br-lan',
+		lan_devices: managed_lans(g),
 		balance: (g.balance in MODES) ? g.balance : 'auto',
 		primary: g.primary ?? null,
 		overflow_at: clamp(num(g.overflow_at, 80), 30, 100),
@@ -233,24 +242,80 @@ function l3_dev(ifs) {
 	return (d && fs.access(`/sys/class/net/${d}`)) ? d : null;
 }
 
-function read_ifaces() {
-	let dump = bus.call('network.interface', 'dump')?.interface ?? [];
-	let lan = find_iface(dump, 'lan');
-	let pfx = [];
-	for (let a in (lan?.['ipv6-prefix-assignment'] ?? []))
-		push(pfx, `${a.address}/${a.mask}`);
-	for (let i in dump)
+// Prefixes for exclusions and flow accounting must include every managed LAN.
+function lan_networks(dump) {
+	let devices = managed_lans(), pfx = [], n4 = [];
+	for (let i in dump) {
+		if ((i.l3_device ?? i.device) in devices) {
+			for (let a in (i['ipv6-prefix-assignment'] ?? []))
+				push(pfx, `${a.address}/${a.mask}`);
+			for (let a in (i['ipv4-address'] ?? [])) {
+				let ip = ip4_int(a.address), m = clamp(int(a.mask ?? 32), 0, 32);
+				if (ip == null) continue;
+				let mk = m ? (0xffffffff << (32 - m)) & 0xffffffff : 0;
+				push(n4, [ ip & mk, mk ]);
+			}
+		}
 		for (let a in (i['ipv6-prefix'] ?? []))
 			push(pfx, `${a.address}/${a.mask}`);
-	lan_prefixes = sort(uniq(pfx));
-	let n4 = [];
-	for (let a in (lan?.['ipv4-address'] ?? [])) {
-		let ip = ip4_int(a.address), m = clamp(int(a.mask ?? 32), 0, 32);
-		if (ip == null) continue;
-		let mk = m ? (0xffffffff << (32 - m)) & 0xffffffff : 0;
-		push(n4, [ ip & mk, mk ]);
 	}
-	lan4_nets = n4;
+	return { prefixes: sort(uniq(pfx)), ipv4: n4 };
+}
+
+// Advisory odhcpd configuration checks, separate from uplink reachability.
+// These do not change RA policy or prove that a client received an advert.
+function lan_ipv6_diagnostics(dump, sections, upstream_available) {
+	let result = [];
+	for (let iface in dump) {
+		let dev = iface.l3_device ?? iface.device;
+		if (!(dev in managed_lans())) continue;
+		let cfg = null;
+		for (let section in sections)
+			if (iface.interface in as_list(section.interface ?? section['.name'])) { cfg = section; break; }
+		let prefixes = [ ...(iface['ipv6-prefix-assignment'] ?? []), ...(iface['ipv6-address'] ?? []) ];
+		let live = filter(prefixes, (a) => num(a.valid, 1) > 0);
+		let ula = length(filter(live, (a) => !!match(a.address ?? '', /^f[cd][0-9a-f]{2}:/i))) > 0;
+		let global = length(filter(live, (a) => !!match(a.address ?? '', /^[23][0-9a-f]{3}:/i))) > 0;
+		let mode = cfg ? (cfg.ra ?? 'disabled') : null;
+		let def = int(num(cfg?.ra_default, 0));
+		let state, warning = null;
+		if (!cfg) state = 'unmanaged';
+		else if (mode == 'disabled') state = 'disabled';
+		else if (!(mode in [ 'server', 'hybrid' ])) state = 'external';
+		else if (!iface.up) state = 'inactive';
+		else if (cfg.ra_lifetime != null && num(cfg.ra_lifetime, -1) == 0) state = 'default-route-disabled';
+		else if (!ula && !global) {
+			state = 'no-prefix';
+			if (upstream_available)
+				warning = `${iface.interface}: RA server has no IPv6 LAN prefix/address for clients; configure a LAN prefix if client IPv6 is intended`;
+		} else if (!upstream_available) state = 'no-upstream';
+		else if (ula && !global && def == 0) {
+			state = 'default-route-suppressed';
+			warning = `${iface.interface}: IPv6 uplink is healthy, but ULA-only LAN with ra_default=0 suppresses client default-route adverts; set dhcp.${cfg['.name'] ?? iface.interface}.ra_default=1 if NAT6 Internet access is intended`;
+		} else state = 'configured';
+		push(result, { interface: iface.interface, device: dev, ra_mode: mode, ra_default: def,
+			has_ula_prefix: ula, has_global_prefix: global, ra_state: state, warning });
+	}
+	return result;
+}
+
+function refresh_lan_dhcp() {
+	let st = fs.stat('/etc/config/dhcp');
+	let key = st ? `${st.inode}/${st.mtime}/${st.size}` : 'missing';
+	if (key == lan_dhcp_fingerprint) return;
+	lan_dhcp = [];
+	// Diagnostics must not stop routing if DHCP configuration is unavailable.
+	try { cursor().foreach('dhcp', 'dhcp', (section) => push(lan_dhcp, section)); } catch (e) {}
+	lan_dhcp_fingerprint = key;
+}
+
+function read_ifaces() {
+	let dump = bus.call('network.interface', 'dump')?.interface ?? [];
+	refresh_lan_dhcp();
+	lan_snapshot = filter(dump, (iface) => (iface.l3_device ?? iface.device) in managed_lans());
+	let lan = lan_networks(dump);
+	lan_prefixes = lan.prefixes;
+	lan4_nets = lan.ipv4;
 
 	for (let l in links) {
 		let i4 = find_iface(dump, l.iface4), i6 = find_iface(dump, l.iface6);
@@ -397,43 +462,34 @@ function learn_capacity() {
 /* ------------------------------------------------------------ routing */
 
 function want_rules(fam) {
-	let r = [], ok = {};
-	let seen_src = {}, nsrc = {};
-	for (let l in links) {
-		let a = fam == '4' ? l.addr4 : l.addr6;
-		if (!l.main && l.dev && l['gw' + fam] && a) nsrc[a] = (nsrc[a] ?? 0) + 1;
-	}
+	let r = [], ok = {}, seen_src = {};
 	for (let l in links) {
 		if (l.main || !l.dev) continue;
-		let gw = l['gw' + fam];
-		let a = fam == '4' ? l.addr4 : l.addr6;
+		let gw = l['gw' + fam], a = l['addr' + fam];
 		if (!gw || !a) continue;
 		ok[l.name] = true;
 		let fm = `${hex8(l.mark)}/${hex8(MASK)}`;
 		push(r, `priority ${PRIO_SUPPRESS} fwmark ${fm} lookup main suppress_prefixlength 0`);
 		push(r, `priority ${PRIO_MARK} fwmark ${fm} lookup ${l.table}`);
-		// two phones with the same address: device-bound sockets (probes
-		// bound to the netdev) pick their own link's table by oif
-		if (nsrc[a] > 1)
-			push(r, `priority ${PRIO_SRC_OIF} from ${a} oif ${l.dev} lookup ${l.table}`);
+		// Explicit source/device bindings (including probes) outrank general
+		// router failover and keep each backup on its own routing table.
+		push(r, `priority ${PRIO_SRC_OIF} iif lo oif ${l.dev} lookup ${l.table}`);
 		if (!seen_src[a]) {
 			seen_src[a] = true;
 			push(r, `priority ${PRIO_SRC} from ${a} lookup ${l.table}`);
 		}
 	}
-	// main WAN without internet: the router's own DNS/NTP out a healthy link,
-	// preserving specific LAN/VPN routes in main via suppress_prefixlength 0
-	if (G.router_failover && G.enabled && links[0]['h' + fam].state == 'down') {
-		for (let l in links)
-			if (!l.main && ok[l.name] && l['h' + fam].state == 'up') {
-				for (let p in [ 'udp dport 53', 'tcp dport 53', 'udp dport 123' ])
-					push(r, `priority ${PRIO_DNS_LOCAL} iif lo ipproto ${p} lookup main suppress_prefixlength 0`);
-				for (let p in [ 'udp dport 53', 'tcp dport 53', 'udp dport 123' ])
-					push(r, `priority ${PRIO_DNS} iif lo ipproto ${p} lookup ${l.table}`);
-				break;
-			}
-	}
+
 	return { r, ok };
+}
+
+// Select the same healthy primary as the connection policy when possible.
+function router_backup(fam) {
+	if (!G.enabled || !G.router_failover || links[0]?.['h' + fam]?.state != 'down') return null;
+	let candidates = filter(links, (l) => !l.main && l.dev && l['addr' + fam] &&
+		l['gw' + fam] && l['h' + fam]?.state == 'up');
+	let preferred = links[plan[fam]?.primary];
+	return preferred in candidates ? preferred : candidates[0] ?? null;
 }
 
 function count_rules(fam) {
@@ -606,7 +662,33 @@ function nft_objects() {
 		chain(`lp_spill${fam}`, null, spill);
 	}
 
-	let pre = `\t\tiifname != "${G.lan_device}" return\n`;
+	let devices = map(managed_lans(), (d) => `"${d}"`);
+	let ingress = length(devices) == 1 ? devices[0] : `{ ${join(', ', devices)} }`;
+	// Run after initial routing so a VPN-selected egress is not overridden.
+	// Restore established router flows before considering any new fallback.
+	let output = `\t\tct mark & ${hex8(MASK)} != 0 goto lp_restore\n`;
+	output += '\t\tmeta mark & 0x00ffffff != 0 return\n';
+	output += '\t\tct state != new return\n';
+	for (let fam in FAMS) {
+		let backup = router_backup(fam);
+		let dev = fam == '6' ? (links[0]?.dev6 ?? links[0]?.dev) : links[0]?.dev;
+		if (!backup || !dev) continue;
+		let targets = filter(as_list(G['probe' + fam]), (a) => fam == '4' ? ip4_int(a) != null : !!match(a, /^[0-9a-fA-F:]+$/));
+		let ipf = fam == '4' ? 'ip' : 'ip6';
+		let echo = fam == '4' ? 'icmp type echo-request' : 'icmpv6 type echo-request';
+		if (length(targets))
+			output += `\t\toifname "${dev}" ${ipf} daddr { ${join(', ', targets)} } ${echo} return\n`;
+		output += `\t\toifname "${dev}" meta nfproto ipv${fam} meta mark set meta mark | ${hex8(backup.mark)}\n`;
+	}
+	chain('lp_output', 'type route hook output priority mangle + 1; policy accept;', output);
+	// A more-specific main route may have won after marking. Only remember
+	// the connection's backup mark when it actually exits that backup.
+	let remember = '';
+	for (let l in links) if (!l.main && l.dev)
+		remember += `\t\toifname "${l.dev}" meta mark & ${hex8(MASK)} == ${hex8(l.mark)} ct mark set ct mark | ${hex8(l.mark)}\n`;
+	chain('lp_router_mark', 'type filter hook postrouting priority mangle; policy accept;', remember);
+
+	let pre = `\t\tiifname != ${ingress} return\n`;
 	pre += `\t\tct mark & ${hex8(MASK)} != 0 goto lp_restore\n`;
 	if (G.enabled) {
 		pre += '\t\tct state != new return\n';
@@ -634,17 +716,22 @@ function nft_objects() {
 		if (!l.main && l.dev) nat += `\t\toifname "${l.dev}" masquerade\n`;
 	chain('lp_nat', 'type nat hook postrouting priority srcnat - 1; policy accept;', nat);
 
-	let mss = '';
+	let mss = '', local_mss = '', local_mss_in = '';
 	for (let l in links) {
 		if (l.main || !l.dev) continue;
 		for (let ei = 0; ei < 2; ei++) {
 			let f = ei ? 'ipv6' : 'ipv4', m = ei ? l.mtu6 : l.mtu4, ov = ei ? 60 : 40;
 			if (!m) continue;
+			local_mss += `\t\toifname "${l.dev}" meta nfproto ${f} tcp flags & (syn | rst) == syn tcp option maxseg size > ${m - ov} tcp option maxseg size set ${m - ov}\n`;
+			local_mss_in += `\t\tiifname "${l.dev}" meta nfproto ${f} tcp flags & (syn | rst) == syn tcp option maxseg size > ${m - ov} tcp option maxseg size set ${m - ov}\n`;
 			for (let di = 0; di < 2; di++)
 				mss += `\t\t${di ? 'iifname' : 'oifname'} "${l.dev}" meta nfproto ${f} tcp flags & (syn | rst) == syn tcp option maxseg size > ${m - ov} tcp option maxseg size set ${m - ov}\n`;
 		}
 	}
 	chain('lp_mss', 'type filter hook forward priority mangle; policy accept;', mss);
+	// Postrouting sees the final egress after an output-route mark changes it.
+	chain('lp_mss_output', 'type filter hook postrouting priority mangle + 1; policy accept;', local_mss);
+	chain('lp_mss_input', 'type filter hook prerouting priority mangle; policy accept;', local_mss_in);
 	return o;
 }
 
@@ -987,7 +1074,8 @@ function probe_spec() {
 			let fam = FAMS[fi], t = G['probe' + fam], n = length(t);
 			if (!l['up' + fam] || !n) continue;
 			let dup4 = fam == '4' && !l.main && l.addr4 && (addr4_cnt[l.addr4] ?? 0) > 1;
-			let bind = fam == '4' ? ((l.main || dup4) ? l.dev : l.addr4) : (l.addr6 ?? (l.main ? (l.dev6 ?? l.dev) : null));
+			let bind = l.main ? (fam == '6' ? (l.dev6 ?? l.dev) : l.dev) :
+				(fam == '4' ? (dup4 ? l.dev : l.addr4) : l.addr6);
 			if (!bind) continue;
 			push(specs, `${l.name},${fam},${bind},${t[r % n]},${t[(r + 1) % n]}`);
 		}
@@ -1032,7 +1120,11 @@ function health_update(res) {
 		// passive signal: a link receiving real traffic (alive_kbps) is not
 		// "without internet", whatever ICMP says (rate limits, loss under
 		// load): its failed probes are not counted
-		let alive = G.alive_kbps > 0 && l.rx_bps > G.alive_kbps * 1000 && l.tx_bps > 0;
+		// Interface counters mix IPv4 and IPv6. Only a single-stack link
+		// can attribute that traffic to the family being tested. Dual-stack
+		// links rely on their independent probes instead of masking failures.
+		let single_stack = !!l.h4.avail != !!l.h6.avail;
+		let alive = single_stack && G.alive_kbps > 0 && l.rx_bps > G.alive_kbps * 1000 && l.tx_bps > 0;
 		for (let fi = 0; fi < 2; fi++) {
 			let fam = FAMS[fi];
 			let h = l['h' + fam];
@@ -1322,23 +1414,38 @@ function kick() {
 
 function pct(n) { return n * 100 / BUCKETS; }
 
-function active_plan() {
-	return (links[0]?.up4 || !links[0]?.up6) ? (plan['4'] ?? plan['6']) : (plan['6'] ?? plan['4']);
+// Activity describes eligibility for NEW connections, not traffic from
+// existing connections. Report each family before aggregating the result.
+function family_status(l, index, fam) {
+	let healthy = l['h' + fam]?.state == 'up';
+	let p = plan[fam], primary = healthy && (G.enabled ? p?.primary == index : !!l.main);
+	let share = l['wd' + fam] > 0 || l['wu' + fam] > 0;
+	let spread = G.balance == 'auto' ? (G.spill_idle || !!p?.busy) : true;
+	let active = healthy && (G.enabled ? (primary || (share && spread)) : !!l.main);
+	let role = !active ? 'standby' : G.balance != 'auto' && G.enabled ? 'balanced' : primary ? 'primary' : 'overflow';
+	return { primary, active, role };
+}
+
+function primary_name(fam) {
+	let idx = G.enabled ? plan[fam]?.primary : 0;
+	return idx != null && links[idx]?.['h' + fam]?.state == 'up' ? links[idx].name : null;
 }
 
 function status() {
 	let out = [];
+	let ap = primary_name('4') ? plan['4'] : plan['6'];
+	let lan_v6 = lan_ipv6_diagnostics(lan_snapshot, lan_dhcp,
+		length(filter(links, (l) => l.h6?.state == 'up')) > 0);
+	let status_warnings = uniq([ ...warnings, ...map(filter(lan_v6, (l) => l.warning != null), (l) => l.warning) ]);
 	let tot_rx = 0, tot_tx = 0;
-	let ap = active_plan();
 	let any_busy = !!(plan['4']?.busy || plan['6']?.busy);
 	for (let i = 0; i < length(links); i++) {
 		let l = links[i];
 		let healthy = l.h4.state == 'up' || l.h6.state == 'up';
-		let prim = (ap?.primary ?? 0) == i;
-		let share = l.wd4 > 0 || l.wd6 > 0 || l.wu4 > 0 || l.wu6 > 0;
-		let overflowing = G.balance == 'auto' ? (G.spill_idle || any_busy) : true;
-		let active = l.main ? true : (G.enabled && share && overflowing);
-		let role = !healthy ? 'standby' : (G.balance == 'auto' ? (prim ? 'primary' : (share && overflowing) ? 'overflow' : 'standby') : (share ? 'balanced' : 'standby'));
+		let f4 = family_status(l, i, '4'), f6 = family_status(l, i, '6');
+		let prim = f4.primary || f6.primary, active = f4.active || f6.active;
+		let role = prim ? 'primary' :
+			(f4.role == 'balanced' || f6.role == 'balanced') ? 'balanced' : active ? 'overflow' : 'standby';
 		tot_rx += l.rx_bps; tot_tx += l.tx_bps;
 		push(out, {
 			name: l.name, label: l.label, main: l.main, index: l.index,
@@ -1347,7 +1454,11 @@ function status() {
 			up: !!(l.up4 || l.up6), up4: !!l.up4, up6: !!l.up6,
 			addr4: l.addr4, addr6: l.addr6, gw4: l.gw4, gw6: l.gw6,
 			healthy, active, role, primary: prim,
-			state: !(l.up4 || l.up6) ? 'down' : healthy ? ((l.h4.degraded || l.h6.degraded) ? 'degraded' : 'healthy') :
+			active4: f4.active, active6: f6.active,
+			role4: f4.role, role6: f6.role,
+			primary4: f4.primary, primary6: f6.primary,
+			state: !(l.up4 || l.up6) ? 'down' : healthy ? ((l.h4.degraded || l.h6.degraded ||
+				(l.h4.avail && l.h4.state != 'up') || (l.h6.avail && l.h6.state != 'up')) ? 'degraded' : 'healthy') :
 				((l.h4.state == 'unknown' || l.h6.state == 'unknown') ? 'checking' : 'no-internet'),
 			health4: { state: l.h4.state, rtt: l.h4.rtt == null ? null : int(l.h4.rtt), base_rtt: l.h4.base == null ? null : int(l.h4.base),
 				loss: int(l.h4.loss ?? 0), degraded: !!l.h4.degraded, factor: l.h4.factor_s ?? null },
@@ -1366,9 +1477,11 @@ function status() {
 	}
 	return {
 		enabled: G.enabled, scope: G.scope, hosts: G.host, balance: G.balance,
+		lan_devices: managed_lans(), lan_ipv6: lan_v6,
 		weight_mode: G.weight_mode, interval: G.interval, bulk_conns: G.bulk_conns,
 		spill_idle: G.spill_idle,
-		primary: links[ap?.primary ?? 0]?.name, busy: any_busy,
+		primary: primary_name('4') ?? primary_name('6'),
+		primary4: primary_name('4'), primary6: primary_name('6'), busy: any_busy,
 		busy_dn: !!(plan['4']?.busy_dn || plan['6']?.busy_dn),
 		busy_up: !!(plan['4']?.busy_up || plan['6']?.busy_up),
 		primary_util: ap?.util ?? 0,
@@ -1380,7 +1493,7 @@ function status() {
 		learned_upload: length(keys(learned_up)),
 		active: length(filter(out, (x) => !x.main && x.active)) > 0,
 		rx_bps: tot_rx, tx_bps: tot_tx, flows_total,
-		links: out, events, warnings
+		links: out, events, warnings: status_warnings
 	};
 }
 
@@ -1442,7 +1555,8 @@ if (getenv('LINKPOOL_TEST'))
 		BUCKETS, quantize, vmap, weights, dir_busy_step, update_busy,
 		learn_capacity, quality, expand6, parse_v6_pfx, lan_v6_src, lan_src, ip4_int, flows_apply, byte_delta,
 		set_lan4: (n) => { lan4_nets = n; },
-		parse_probe, parse_ethtool_bytes, nft_objects, render,
+		set_lan_snapshot: (dump, sections) => { lan_snapshot = dump; lan_dhcp = sections; },
+		parse_probe, parse_ethtool_bytes, nft_objects, render, want_rules, router_backup, health_update, status, managed_lans, lan_networks, lan_ipv6_diagnostics, refresh_lan_dhcp,
 		set_state: (g, l, p) => { G = g; links = l; plan = p; }
 	}) ? 1 : 0);
 
