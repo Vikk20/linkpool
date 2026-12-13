@@ -2,8 +2,10 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-13
+
 ### Fixed
+- BusyBox `ip` (OpenWrt default) has no `oif` rule selector: the per-device rule is emitted only for links sharing an address again, so rules are no longer re-applied every tick.
 - Router-originated Internet connections, including DoH/DoT and arbitrary application ports, fail over by default after initial routing. Preserve VPN egress, policy marks, specific main routes and device-bound probes; remember only actual backup egress and clamp router TCP MSS.
 - Aggregate interface traffic can no longer hide one address family's failures on a dual-stack link. Retain the traffic-alive safeguard on single-stack links.
 - Report IPv4/IPv6 primaries, activity and roles independently, and aggregate link activity across both families.

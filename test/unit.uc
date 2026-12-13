@@ -252,7 +252,8 @@ ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
 	has(o.lp_mss_input.rules, 'iifname "usb0"', 'return SYN/ACK packets are clamped for local TCP sockets');
 	let rules = join('\n', want_rules('4').r);
 	has(rules, 'lookup main suppress_prefixlength 0', 'specific main routes precede marked backup routing');
-	has(rules, 'priority 5103 iif lo oif usb0 lookup 200', 'explicit backup device bindings keep their own table');
+	lacks(rules, ' oif ', 'no oif selector for a unique address (BusyBox ip lacks it)');
+	has(rules, 'priority 5104 from ', 'source-bound backup probes keep their own table');
 	lacks(rules, 'dport', 'no early port catch-all IP rules bypass a VPN routing table');
 
 	wan.h6.state = 'down';
@@ -265,7 +266,7 @@ ok(quality({ rtt: 50, base: 50, loss: 40 }) == 0.5, 'quality: loss penalty');
 	let phone2 = { ...phone, name: 'tether2', mark: 2 << 24, table: 201, dev: 'usb1',
 		addr4: '203.0.113.2', gw4: '203.0.113.1', h4: { state: 'up' } };
 	has(objects([ phone2 ]).lp_output.rules, 'meta mark set meta mark | 0x02000000', 'select a healthy backup, not the first configured one');
-	has(join('\n', want_rules('4').r), 'iif lo oif usb0 lookup 200', 'failed backup probes remain on their own link');
+	has(join('\n', want_rules('4').r), 'priority 5104 from ', 'failed backup probes remain on their own link');
 	phone.h4.state = 'up';
 	phone.gw4 = null;
 	lacks(objects().lp_output.rules, 'meta nfproto ipv4 meta mark', 'backup without a gateway is not used');

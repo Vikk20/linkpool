@@ -462,7 +462,11 @@ function learn_capacity() {
 /* ------------------------------------------------------------ routing */
 
 function want_rules(fam) {
-	let r = [], ok = {}, seen_src = {};
+	let r = [], ok = {}, seen_src = {}, nsrc = {};
+	for (let l in links) {
+		let a = l['addr' + fam];
+		if (!l.main && l.dev && l['gw' + fam] && a) nsrc[a] = (nsrc[a] ?? 0) + 1;
+	}
 	for (let l in links) {
 		if (l.main || !l.dev) continue;
 		let gw = l['gw' + fam], a = l['addr' + fam];
@@ -471,9 +475,12 @@ function want_rules(fam) {
 		let fm = `${hex8(l.mark)}/${hex8(MASK)}`;
 		push(r, `priority ${PRIO_SUPPRESS} fwmark ${fm} lookup main suppress_prefixlength 0`);
 		push(r, `priority ${PRIO_MARK} fwmark ${fm} lookup ${l.table}`);
-		// Explicit source/device bindings (including probes) outrank general
-		// router failover and keep each backup on its own routing table.
-		push(r, `priority ${PRIO_SRC_OIF} iif lo oif ${l.dev} lookup ${l.table}`);
+		// Two links with the same address: device-bound sockets (probes)
+		// pick their own link's table by oif. Only emitted when needed:
+		// BusyBox ip (OpenWrt default) has no 'oif' selector, and a rule that
+		// fails to add makes count_rules re-apply every tick.
+		if (nsrc[a] > 1)
+			push(r, `priority ${PRIO_SRC_OIF} from ${a} oif ${l.dev} lookup ${l.table}`);
 		if (!seen_src[a]) {
 			seen_src[a] = true;
 			push(r, `priority ${PRIO_SRC} from ${a} lookup ${l.table}`);
