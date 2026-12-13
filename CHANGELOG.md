@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [1.3.1] - 2026-12-13
 
 ### Added
 - Per-link `upload` option: `0` keeps upload-weighted and learned-upload connections off the link.
