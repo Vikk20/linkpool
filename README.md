@@ -227,7 +227,9 @@ estimates), `weight`, `min_weight`.
 
 `config link '<name>'`: `index` (1–15: mark bit and table 199+index),
 `iface4`, `iface6`, `label`, `capacity`, `capacity_up`, `weight`, `max_weight`,
-`mtu` (`auto` or a number), `mtu_default`, `auto_bind`, `enabled`.
+`mtu` (`auto` or a number), `mtu_default`, `auto_bind`, `enabled`, `upload`
+(`0`: no upload-weighted or learned-upload connections on this link while
+another link can take them; download ACKs and requests still use it).
 
 ### Multiple LANs and status
 

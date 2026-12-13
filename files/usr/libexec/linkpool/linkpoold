@@ -161,6 +161,7 @@ function load_cfg() {
 			iface4: s.iface4, iface6: s.iface6, stats_method: 'netdev',
 			capacity: num(s.capacity, 100), capacity_up: num(s.capacity_up, num(s.capacity, 100) / 5),
 			weight: num(s.weight, 50), min_weight: 0, max_weight: num(s.max_weight, 100),
+			upload: s.upload != '0',
 			mtu_cfg: s.mtu ?? 'auto', mtu_default: num(s.mtu_default, 1400) });
 	});
 	const KEEP = [ 'dev', 'dev6', 'up4', 'up6', 'gw4', 'gw6', 'addr4', 'addr6', 'h4', 'h6', 'rx', 'tx', 'rx_bps', 'tx_bps',
@@ -897,9 +898,15 @@ function weights(fam, cand, up, by_headroom) {
 	let res = map(links, () => 0);
 	if (!length(cand) || (length(cand) == 1 && cand[0] == 0)) { res[0] = BUCKETS; return res; }
 	let base = [];
+	// upload '0' links take no upload-weighted connections while another
+	// candidate may upload
+	let may_up = false;
+	for (let i in cand)
+		if (links[i].upload !== false) may_up = true;
 	for (let i = 0; i < length(links); i++) {
 		let l = links[i];
-		base[i] = (i in cand) ? link_weight_base(l, fam, up, by_headroom) : 0;
+		let skip = !(i in cand) || (up && may_up && l.upload === false);
+		base[i] = skip ? 0 : link_weight_base(l, fam, up, by_headroom);
 	}
 	let sum = 0;
 	for (let b in base) sum += b;

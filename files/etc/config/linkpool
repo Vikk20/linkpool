@@ -100,6 +100,8 @@ config link 'tether'
 	option iface6 'tether6'
 	option capacity '100'
 	option capacity_up '10'
+	# '0' = send no upload-heavy traffic here (download ACKs still pass)
+	option upload '1'
 	option weight '60'
 	option max_weight '90'
 	# 'auto' = probe path MTU at link up; or a number
